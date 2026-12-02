@@ -63,6 +63,11 @@ class ReleaseEntry:
 
 _RELEASES = (
     ReleaseEntry(
+        version="0.9.282", released_on="2026-12-02", public=True,
+        changes_en=("OSIA’s original code, documentation, logo and visual assets are now available under Apache License 2.0. The downloads include the license and attribution notices.",),
+        changes_fr=("Le code, la documentation, le logo et les visuels originaux d’OSIA sont désormais sous licence Apache 2.0. Les téléchargements incluent la licence et les notices d’attribution.",),
+    ),
+    ReleaseEntry(
         version="0.9.281", released_on="2026-11-28", public=True,
         changes_en=("Projects show their conversations immediately and keep their rows ready when reopened.",
                     "Page and settings transitions are shorter. The history refreshes in the background."),

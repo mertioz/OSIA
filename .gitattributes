@@ -23,3 +23,6 @@ packaging/windows/licenses/codex/NOTICE text eol=lf
 *.png       binary
 *.exe       binary
 assets/wake/vosk-fr/** binary
+
+/LICENSE text eol=lf
+/NOTICE text eol=lf

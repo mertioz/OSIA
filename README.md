@@ -42,10 +42,10 @@ uses your configured STT provider. See [model, training and acceptance details](
 ## License
 
 Original OSIA code, documentation, logo and visual assets use the
-[MIT License](LICENSE), which permits commercial reuse. See [LICENSING.md](LICENSING.md)
+[Apache License, Version 2.0](LICENSE), which permits commercial reuse. See [LICENSING.md](LICENSING.md)
 and [third-party notices](THIRD_PARTY_NOTICES.md) for dependency terms.
 
-En français, la licence MIT autorise la réutilisation commerciale du code et
+En français, la licence Apache 2.0 autorise la réutilisation commerciale du code et
 des visuels originaux d’OSIA.
 
 Report vulnerabilities privately as described in SECURITY.md.

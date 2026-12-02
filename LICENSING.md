@@ -1,22 +1,22 @@
 # OSIA licensing
 
-Effective 17 November 2026.
+Effective 2 December 2026.
 
-The [MIT License](LICENSE) covers original OSIA code, documentation, the logo
-and other original visual assets. Commercial use, modification, distribution
-and sale are permitted. Include the copyright and permission notices in copies
-or substantial portions of the licensed material.
+The Apache License, Version 2.0 covers OSIA’s original source code,
+documentation, logo and visual assets. It permits commercial and proprietary
+reuse, modification and distribution subject to the license terms.
+Section 6 of the license governs the use of names and trademarks.
 
-OSIA has withdrawn its separate approval policy for the OSIA name, logo and
-visual assets.
+When redistributing OSIA, provide a copy of the license, mark modified files,
+retain applicable attribution notices and pass on the relevant contents of
+NOTICE as required by section 4. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-Third-party code, framework templates, fonts, models and other materials retain
-their own licenses and notices. Earlier distributions retain the permissions
-granted with those versions.
+Third-party libraries, fonts, models and other separately licensed material
+retain their own licenses. Earlier releases keep the permissions originally
+granted for those copies. NOTICE preserves the earlier MIT copyright and
+permission notice.
 
-Contribute only material you have the right to provide under the MIT License or
-under a separately identified license for third-party material.
+Contributions intentionally submitted for inclusion in OSIA are covered by
+section 5 of the Apache License, Version 2.0.
 
-For packaged Desktop builds, consult the third-party notices for the exact
-distribution. Qt for Python (PySide6) and its Qt libraries have their own
-license terms, as do the other bundled runtimes and models.
+For the bundled components, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the notices shipped with your build.
