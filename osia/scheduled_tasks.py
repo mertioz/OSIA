@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import secrets
+import threading
 import time
 import unicodedata
 from datetime import datetime, timedelta
@@ -762,9 +763,12 @@ def _resolve_model_metadata(
                 "model id matches more than one provider",
                 candidates=[_model_metadata_from_match(m) for m in exact[:8]],
             )
-        if not raw_provider and not explicit:
-            provider = provider_for_model(raw_id)
-            return {"provider": provider, "id": raw_id, "label": raw_id}
+        if not explicit:
+            # A saved account, remote or local model can be absent from the
+            # discovery cache. Its exact identity still belongs to the task.
+            label = model.get("label") if isinstance(model, dict) else None
+            return {"provider": raw_provider or provider_for_model(raw_id),
+                    "id": raw_id, "label": str(label or raw_id)}
 
     query = raw_query or raw_id
     folded_query = _fold_text(query)
@@ -808,6 +812,17 @@ def _resolve_model_metadata(
 
 
 def _normalize_model_field(job: dict[str, Any]) -> tuple[dict[str, str] | None, bool]:
+    saved = job.get("model")
+    if isinstance(saved, dict):
+        provider = str(saved.get("provider") or saved.get("model_provider") or "").strip()
+        model_id = str(saved.get("id") or saved.get("model_id") or saved.get("model") or "").strip()
+        if provider and model_id:
+            from osia.deepseek import migrate_model_id
+
+            canonical_id = migrate_model_id(provider, model_id)
+            label = str(saved.get("label") or saved.get("name") or canonical_id).strip()
+            meta = {"provider": provider, "id": canonical_id, "label": label or canonical_id}
+            return meta, saved != meta
     if "model" not in job and not (job.get("model_id") or job.get("model_provider")):
         return None, False
     try:
@@ -1473,11 +1488,18 @@ def replace_scheduled_tasks_from_settings(
                 candidate = dict(previous)
                 redacted_round_trip = incoming.get("task_redacted") is True
                 for key in ("title", "task", "schedule", "conversation_id", "timezone"):
-                    if redacted_round_trip and key in {"title", "task"}:
+                    if redacted_round_trip and (
+                        key in {"title", "task"} or
+                        (key in {"conversation_id", "timezone"} and not incoming.get(key))
+                    ):
                         continue
                     if key in incoming:
                         candidate[key] = copy.deepcopy(incoming.get(key))
-                if "model" in incoming:
+                if "model" in incoming and not (
+                    redacted_round_trip and not _model_identity(incoming)["id"]
+                ):
+                    candidate.pop("model_id", None)
+                    candidate.pop("model_provider", None)
                     if incoming.get("model") in (None, ""):
                         candidate.pop("model", None)
                     else:
@@ -1489,6 +1511,8 @@ def replace_scheduled_tasks_from_settings(
                     else str(previous.get("source") or "settings")
                 )
                 candidate["task"] = normalize_task_instruction(candidate.get("task"))
+                if not str(candidate.get("title") or "").strip():
+                    candidate["title"] = candidate["task"][:80] or "Scheduled task"
                 task_changed = candidate["task"] != str(previous.get("task") or "")
                 if task_changed:
                     candidate["execution_mode"] = (
@@ -1732,6 +1756,88 @@ def _equivalent_operation_id(
     })[:48]
 
 
+class ScheduledOccurrenceCancelled(Exception):
+    """The exact occurrence was stopped before dispatch or by its running agent."""
+
+
+def cancel_scheduled_occurrence(task_id: str, occurrence_id: str) -> dict[str, Any]:
+    """Request Stop for one running occurrence without disabling the next one."""
+    if not isinstance(task_id, str) or not isinstance(occurrence_id, str) or not (
+        _TASK_ID_RE.fullmatch(task_id) and 0 < len(occurrence_id) <= 160
+    ):
+        return _result_error(ERROR_VALIDATION, "Task and occurrence are required.")
+    with config.settings_transaction():
+        jobs = _load_jobs()
+        index = _find_index(jobs, task_id)
+        if index < 0:
+            return _result_error(ERROR_NOT_FOUND, "Scheduled task not found.")
+        job = jobs[index]
+        if job.get("cancel_requested_occurrence_id") == occurrence_id:
+            return _result_ok(changed=False)
+        if job.get("execution_state") != RUNNING or job.get("active_occurrence_id") != occurrence_id:
+            return _result_error(ERROR_STALE, "This occurrence is no longer running.")
+        job["cancel_requested_occurrence_id"] = occurrence_id
+        _save_jobs(jobs)
+    _notify_changed()
+    return _result_ok(changed=True)
+
+
+def occurrence_stop_requested(execution: dict[str, Any]) -> bool:
+    """Read the canonical settings, including edits made by the other PC process."""
+    if not execution.get("task_id") or not execution.get("occurrence_id") or "task_revision" not in execution:
+        return False
+    jobs = config.get_setting("cron_jobs", []) or []
+    job = next((j for j in jobs if isinstance(j, dict) and j.get("id") == execution["task_id"]), None)
+    if job is None:
+        return True
+    return bool(
+        not _matches_scheduled_revision(execution, job)
+        or not job.get("enabled")
+        or job.get("cancel_requested_occurrence_id") == execution["occurrence_id"]
+    )
+
+
+def run_cancellable_occurrence(agent, task: str, execution: dict[str, Any], **options) -> str:
+    """Forward Stop to the canonical agent even while a provider is streaming."""
+    if occurrence_stop_requested(execution):
+        raise ScheduledOccurrenceCancelled
+    turn_id = execution["occurrence_id"]
+    done = threading.Event()
+    changed = threading.Event()
+    accepted = threading.Event()
+    unsubscribe = add_change_callback(changed.set)
+
+    def watch() -> None:
+        while not done.is_set():
+            changed.clear()
+            if occurrence_stop_requested(execution):
+                if agent.request_turn_cancellation_intent(turn_id, effect_possible=True):
+                    accepted.set()
+                    agent._invalidate_execution_generation(turn_id)
+                    agent.request_turn_cancellation(turn_id, effect_possible=True)
+                return
+            # In-process writes wake us immediately. The GUI and mobile server
+            # can own different processes and share this same settings file.
+            changed.wait(0.2)
+
+    watcher = threading.Thread(target=watch, name="osia-cron-stop", daemon=True)
+    watcher.start()
+    try:
+        reply = agent.run_scheduled(task, execution, **options)
+    except Exception:
+        if not accepted.is_set():
+            raise
+        reply = ""
+    finally:
+        done.set()
+        changed.set()
+        unsubscribe()
+        watcher.join()
+    if accepted.is_set():
+        raise ScheduledOccurrenceCancelled
+    return reply
+
+
 def scheduled_execution_block_state(execution: dict[str, Any] | None) -> str:
     """Return a durable block state for one launched occurrence, else ``""``."""
 
@@ -1743,6 +1849,8 @@ def scheduled_execution_block_state(execution: dict[str, Any] | None) -> str:
         return ERROR_BLOCKED
     if not _matches_scheduled_revision(execution, job):
         return ERROR_STALE
+    if execution.get("occurrence_id") and job.get("cancel_requested_occurrence_id") == execution["occurrence_id"]:
+        return "user_cancelled"
     return _job_execution_state(job)
 
 
@@ -1759,6 +1867,8 @@ def mark_scheduled_task_running(execution: dict[str, Any]) -> bool:
         if not _matches_scheduled_revision(execution, job) or _job_execution_state(job):
             return False
         job["execution_state"] = RUNNING
+        job["active_occurrence_id"] = execution["occurrence_id"]
+        job.pop("cancel_requested_occurrence_id", None)
         job["updated_at"] = _iso()
         jobs[idx] = job
         _save_jobs(jobs)
@@ -1776,9 +1886,10 @@ def mark_scheduled_task_finished(execution: dict[str, Any]) -> None:
         if idx < 0:
             return
         job = dict(jobs[idx])
-        if not _matches_scheduled_revision(execution, job) or job.get("execution_state") != RUNNING:
+        if job.get("execution_state") != RUNNING or job.get("active_occurrence_id") != execution.get("occurrence_id"):
             return
         job["execution_state"] = ""
+        job.pop("active_occurrence_id", None)
         job["updated_at"] = _iso()
         jobs[idx] = job
         _save_jobs(jobs)
@@ -1939,7 +2050,7 @@ def record_scheduled_occurrence(
 
 
 def sanitized_mobile_jobs(jobs: Any = None) -> list[dict[str, Any]]:
-    """Return task-management metadata without instructions or scopes."""
+    """Project user-editable settings for the authenticated paired client."""
 
     source = _load_normalized_jobs() if jobs is None else [
         dict(item) for item in jobs if isinstance(item, dict)
@@ -1959,46 +2070,35 @@ def sanitized_mobile_jobs(jobs: Any = None) -> list[dict[str, Any]]:
         try:
             ZoneInfo(timezone_name)
         except (ZoneInfoNotFoundError, ValueError):
-            timezone_name = ""
-        stored_model = _model_identity(job)
-        model = {"provider": "", "id": ""}
-        try:
-            models, _provider_for_model = _model_registry_snapshot()
-            exact_models = [
-                item for item in models if isinstance(item, dict)
-                and str(item.get("id") or "") == stored_model["id"]
-                and (
-                    not stored_model["provider"]
-                    or str(item.get("provider") or "")
-                    == stored_model["provider"]
-                )
-            ]
-            if len(exact_models) == 1:
-                model = _model_identity({
-                    "model": _model_metadata_from_match(exact_models[0]),
-                })
-        except Exception:
-            pass
-        for name in ("provider", "id"):
-            value = str(model.get(name) or "")
-            if (
-                len(value) > 160
-                or "://" in value
-                or "\\" in value
-                or not re.fullmatch(r"[A-Za-z0-9_.:/+-]*", value)
+            if timezone_name not in {*time.tzname, _local_timezone_name(), "local", "localtime"}:
+                timezone_name = ""
+        stored_model = job.get("model")
+        if not isinstance(stored_model, dict) and (stored_model or job.get("model_id")):
+            stored_model, _ = _normalize_model_field(job)
+        model = None
+        if isinstance(stored_model, dict):
+            identity = _model_identity({"model": stored_model})
+            if identity["id"] and all(
+                "://" not in value and re.fullmatch(r"[A-Za-z0-9_.:/@+-]{0,256}", value)
+                for value in identity.values()
             ):
-                model[name] = ""
+                model = {**identity, "label": str(stored_model.get("label") or identity["id"])}
+        occurrence_id = job.get("active_occurrence_id")
+        running = job.get("execution_state") == RUNNING and bool(occurrence_id)
         sanitized.append({
+            **public,
             "id": public["task_id"],
-            "title": "Scheduled task",
-            "task": "Scheduled task",
-            "task_redacted": True,
+            "title": str(job.get("title") or ""),
+            "task": str(job.get("task") or ""),
+            "conversation_id": job.get("conversation_id") or None,
             "schedule": schedule,
             "timezone": timezone_name,
             "enabled": public["enabled"],
-            "desired_enabled": bool(job.get("desired_enabled", False)),
+            "desired_enabled": bool(job.get("desired_enabled", public["enabled"])),
             "model": model,
-            **public,
+            **({"active_occurrence_id": occurrence_id,
+                "cancel_requested": job.get("cancel_requested_occurrence_id") == occurrence_id}
+               if running else {}),
         })
     return sanitized
 

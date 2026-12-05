@@ -672,8 +672,8 @@ class CronManager:
 
                     blocked = scheduled_execution_block_state(execution_context)
                     occurrence_outcome = (
-                        "blocked_execution" if blocked or status in {"hard_safety_block", "blocked_verified"}
-                        else "cancelled_proven" if status == "user_cancelled"
+                        "cancelled_proven" if status == "user_cancelled"
+                        else "blocked_execution" if (blocked and blocked != "user_cancelled") or status in {"hard_safety_block", "blocked_verified"}
                         else status if status in {"success_verified", "completed_unverified"}
                         else "outcome_unknown"
                     )

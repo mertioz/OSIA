@@ -331,6 +331,7 @@ def relay_frame_priority(frame: Mapping[str, Any]) -> str:
         "conversation_history",
         "relay_chunk_error",
         "cron_notification",
+        "cancel_scheduled_occurrence",
     }:
         return PRIORITY_CRITICAL
     if frame_type in {"heartbeat_data", "mcp_status"}:

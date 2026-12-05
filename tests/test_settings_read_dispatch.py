@@ -293,5 +293,29 @@ def test_stale_mobile_cron_write_returns_fresh_config_without_deleting_jobs(tmp_
             fresh = frame["config"]
             assert fresh["cron_jobs_revision"] != original["cron_jobs_revision"]
             assert [job["id"] for job in fresh["cron_jobs"]] == [created["task_id"]]
-            assert fresh["cron_jobs"][0]["task_redacted"] is True
+            assert fresh["cron_jobs"][0]["task"] == "Return desktop status"
+            assert not fresh["cron_jobs"][0].get("task_redacted")
             assert [job["id"] for job in scheduled_tasks.scheduler_jobs_snapshot()] == [created["task_id"]]
+
+            from osia.utils import assets
+            monkeypatch.setattr(assets, "autostart_enabled", lambda: True)
+            socket.send_json({"type": "get_config", "include_desktop_general": True})
+            while True:
+                frame = socket.receive_json()
+                if frame.get("type") == "config" and "desktop_autostart_enabled" in frame["config"]:
+                    break
+            assert frame["config"]["desktop_autostart_enabled"] is True
+            item = scheduled_tasks.scheduler_jobs_snapshot()[0]
+            occurrence = {key: item[key] for key in ("task_revision", "definition_hash", "authorization_revision")}
+            occurrence.update(task_id=item["id"], occurrence_id="cron_occ_demo")
+            assert scheduled_tasks.mark_scheduled_task_running(occurrence)
+            for target, expected in (("obsolete", False), ("cron_occ_demo", True)):
+                socket.send_json({"type": "cancel_scheduled_occurrence", "task_id": item["id"], "occurrence_id": target})
+                while True:
+                    frame = socket.receive_json()
+                    response = frame.get("config", {}).get("cron_cancel_result")
+                    if response and response["occurrence_id"] == target:
+                        break
+                assert response["ok"] is expected
+                snapshot = frame["config"]["cron_jobs"][0]
+                assert snapshot["enabled"] and snapshot["cancel_requested"] is expected

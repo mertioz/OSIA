@@ -317,7 +317,10 @@ def set_autostart(enabled: bool) -> bool:
     except OSError as exc:
         print(f"[autostart] could not record manual choice: {type(exc).__name__}")
     try:
-        return _configure_autostart(enabled)
+        applied = _configure_autostart(enabled)
+        if applied:
+            config.notify_config_changed("desktop_autostart_enabled")
+        return applied
     except (ImportError, OSError, ValueError) as exc:
         print(f"[autostart] login setting update failed: {type(exc).__name__}")
         return False

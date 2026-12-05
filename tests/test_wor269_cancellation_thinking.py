@@ -141,6 +141,25 @@ def test_cancel_during_provider_reasoning_closes_stream_and_trace_immediately(
         assert agent.request_turn_cancellation_intent(binding["turn_id"])
 
 
+def test_empty_cancelled_projection_does_not_initialize_document_storage(tmp_path, monkeypatch):
+    import builtins
+    from osia.turn_terminality import TurnTerminalityController
+
+    requested = []
+    original = builtins.__import__
+    def observing_import(name, *args, **kwargs):
+        if name == "osia.document_artifacts":
+            requested.append(name)
+        return original(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, "__import__", observing_import)
+    controller = TurnTerminalityController(turn_id="cancel-empty", objective="chat",
+                                           execution_required=False, storage_dir=tmp_path)
+    assert controller.try_request_cancellation(effect_possible=False)
+    controller.attach_final_projection(artifact_refs=[])
+    assert controller.snapshot()["terminal_state"] == "user_cancelled"
+    assert requested == []
+
+
 def test_cancel_before_dispatch_prevents_provider_and_next_action(tmp_path):
     binding = _binding("turn_cancel_before_dispatch")
     with patch("osia.turn_terminality.CONFIG_DIR", str(tmp_path)):

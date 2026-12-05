@@ -319,8 +319,7 @@ def test_universal_destruction_barrier_still_blocks(scheduled_runtime, tmp_path,
         assert not hasattr(action_policy, "scheduled_permission_gate")
 
 
-def test_mobile_payload_and_notification_are_sanitized(scheduled_runtime):
-    _values = scheduled_runtime
+def test_paired_editor_shows_task_but_notification_omits_private_content(scheduled_runtime):
     sentinel = "PRIVATE_FILENAME_RECIPIENT_URL"
     created = scheduled_tasks.create_scheduled_task(
         title=sentinel,
@@ -331,14 +330,16 @@ def test_mobile_payload_and_notification_are_sanitized(scheduled_runtime):
     )["job"]
     mobile = scheduled_tasks.sanitized_mobile_jobs()
     serialized = json.dumps(mobile)
-    assert sentinel not in serialized
-    assert created["task"] not in serialized
+    assert mobile[0]["title"] == sentinel
+    assert mobile[0]["task"] == created["task"]
     for forbidden in ("grant_refs", "scope_hash", "call_binding", "arguments"):
         assert forbidden not in serialized
-    assert mobile[0]["task_redacted"] is True
+    assert not mobile[0].get("task_redacted")
 
     tampered = {
         **created,
+        "task": "Show the time",
+        "title": "Clock",
         "schedule": sentinel,
         "timezone": sentinel,
         "model": {"provider": sentinel, "id": f"https://{sentinel}"},
@@ -360,6 +361,90 @@ def test_mobile_payload_and_notification_are_sanitized(scheduled_runtime):
     assert sentinel not in json.dumps(frame)
     assert frame["title"] == "Scheduled task"
     assert frame["safe_category"] == "safe_local_setting"
+
+
+def test_mobile_round_trip_preserves_account_model_and_link(scheduled_runtime, monkeypatch):
+    job = _create_sensitive()
+    model = {"id": "gpt-6.2", "provider": "chatgpt_account", "label": "GPT 6.2"}
+    monkeypatch.setattr(scheduled_tasks, "_model_registry_snapshot", lambda: (
+        [{**model, "provider": "openai"}], lambda _: "openai"))
+    view = scheduled_tasks.sanitized_mobile_jobs()
+    view[0].update(model=model, conversation_id="paired-conversation", task="Vérifie la météo")
+    saved = scheduled_tasks.replace_scheduled_tasks_from_settings(view)
+    assert saved["ok"]
+    item, = scheduled_tasks.sanitized_mobile_jobs()
+    assert (item["id"], item["task"], item["model"], item["conversation_id"]) == (
+        job["id"], "Vérifie la météo", model, "paired-conversation")
+    # An older phone can still round-trip an old redacted snapshot safely.
+    legacy = {**item, "task_redacted": True, "task": "Scheduled task",
+              "model": {"id": "", "provider": ""}, "conversation_id": None}
+    assert scheduled_tasks.replace_scheduled_tasks_from_settings([legacy])["ok"]
+    assert scheduled_tasks.sanitized_mobile_jobs() == [item]
+
+
+@pytest.mark.parametrize("action", ["stop", "disable", "delete"])
+def test_running_occurrence_is_interrupted_at_its_owner(scheduled_runtime, monkeypatch, action):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    job = _create_sensitive()
+    run = _execution(job, "cron_occ_test")
+    assert scheduled_tasks.mark_scheduled_task_running(run)
+    assert not scheduled_tasks.cancel_scheduled_occurrence(job["id"], "other")["ok"]
+    assert scheduled_tasks.sanitized_mobile_jobs()[0]["active_occurrence_id"] == run["occurrence_id"]
+    started, stopped = threading.Event(), threading.Event()
+    agent = Mock()
+    def stream(*args, **kwargs):
+        started.set()
+        assert stopped.wait(3)
+        return "late reply"
+    agent.run_scheduled.side_effect = stream
+    agent.request_turn_cancellation_intent.return_value = True
+    agent.request_turn_cancellation.side_effect = lambda *args, **kwargs: stopped.set()
+    with ThreadPoolExecutor() as pool:
+        worker = pool.submit(scheduled_tasks.run_cancellable_occurrence, agent, "task", run)
+        assert started.wait(2)
+        if action == "stop":
+            assert scheduled_tasks.cancel_scheduled_occurrence(job["id"], run["occurrence_id"])["ok"]
+        elif action == "disable":
+            # A different OSIA process sees only the committed settings file.
+            monkeypatch.setattr(scheduled_tasks, "_notify_changed", lambda: None)
+            assert scheduled_tasks.disable_scheduled_task(job["id"])["ok"]
+        else:
+            assert scheduled_tasks.delete_scheduled_task(task_id=job["id"])["ok"]
+        with pytest.raises(scheduled_tasks.ScheduledOccurrenceCancelled):
+            worker.result(timeout=3)
+    agent._invalidate_execution_generation.assert_called_once_with(run["occurrence_id"])
+    scheduled_tasks.mark_scheduled_task_finished(run)
+    if action == "stop":
+        remaining, = scheduled_tasks.sanitized_mobile_jobs()
+        assert remaining["enabled"] and "active_occurrence_id" not in remaining
+        next_run = _execution(_current(job["id"]), "next_occurrence")
+        assert scheduled_tasks.mark_scheduled_task_running(next_run)
+        assert not scheduled_tasks.cancel_scheduled_occurrence(job["id"], run["occurrence_id"])["ok"]
+        assert not scheduled_tasks.occurrence_stop_requested(next_run)
+
+
+def test_stop_observed_at_tool_dispatch_before_worker_notification(scheduled_runtime, monkeypatch):
+    from unittest.mock import Mock
+    from osia import agent
+    from osia.tool_contracts import ExecutionOutcome
+
+    job = _create_sensitive()
+    run = _execution(job, "cron_occ_boundary")
+    assert scheduled_tasks.mark_scheduled_task_running(run)
+    assert scheduled_tasks.cancel_scheduled_occurrence(job["id"], run["occurrence_id"])["ok"]
+    tool = Mock()
+    monkeypatch.setitem(agent.TOOL_MAP, "read_file", tool)
+    _, contract = agent._tool_spec_and_contract("read_file", {"path": "sample"}, "")
+    token = agent._SCHEDULED_EXECUTION_CONTEXT.set(run)
+    try:
+        record = agent._execute_tool_once_record("read_file", {"path": "sample"}, timeout_s=1, contract=contract)
+    finally:
+        agent._SCHEDULED_EXECUTION_CONTEXT.reset(token)
+    assert record.outcome is ExecutionOutcome.CANCELLED_PROVEN
+    tool.assert_not_called()
 
 
 def test_cron_editor_revision_ignores_run_metadata_but_rejects_stale_definitions(

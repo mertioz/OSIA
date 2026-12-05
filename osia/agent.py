@@ -4962,6 +4962,12 @@ def _execute_tool_once_record(
                 store=attempt_store,
             ):
                 publish_tool_attempt_event("dispatcher_running")
+                scheduled = _SCHEDULED_EXECUTION_CONTEXT.get()
+                if scheduled:
+                    from osia.scheduled_tasks import occurrence_stop_requested
+
+                    if occurrence_stop_requested(scheduled):
+                        raise _ExecutionCancelledBeforeDispatch()
                 if enforce_execution_permit:
                     from osia.action_policy import consume_pending_execution_permit
 

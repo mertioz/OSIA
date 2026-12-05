@@ -90,6 +90,7 @@ _SERVER_CONVERSATION_CHANGED_URL = (
 _SERVER_MOBILE_CATALOGUE_URL = (
     "http://127.0.0.1:8765/internal/mobile_catalogue_changed"
 )
+_SERVER_DESKTOP_SETTINGS_URL = "http://127.0.0.1:8765/internal/desktop_settings_changed"
 _SERVER_CHATGPT_ACCOUNT_URL = (
     "http://127.0.0.1:8765/internal/chatgpt_account_changed"
 )
@@ -1879,6 +1880,7 @@ def wake_mode(startup=None, maintenance=None):
     )
     from osia import scheduled_tasks
     from osia.config import (
+        add_setting_change_listener,
         load_settings,
         set_model_selection,
         set_setting,
@@ -5061,7 +5063,13 @@ def wake_mode(startup=None, maintenance=None):
         model: dict | None = None,
         scheduled_execution: dict | None = None,
     ) -> dict:
-        if not handler_lock.acquire(timeout=120):
+        deadline = time.monotonic() + 120
+        acquired = handler_lock.acquire(blocking=False)
+        while not acquired and time.monotonic() < deadline:
+            if scheduled_execution and scheduled_tasks.occurrence_stop_requested(scheduled_execution):
+                return {"status": "user_cancelled"}
+            acquired = handler_lock.acquire(timeout=0.2)
+        if not acquired:
             print(f"[CRON] busy â€” scheduled task skipped: {task_text[:60]}")
             return {
                 "status": "failed",
@@ -5073,6 +5081,8 @@ def wake_mode(startup=None, maintenance=None):
             or f"cron-{uuid.uuid4().hex}"
         )
         try:
+            if scheduled_execution and scheduled_tasks.occurrence_stop_requested(scheduled_execution):
+                return {"status": "user_cancelled"}
             tts_stop()
             model_meta = model if isinstance(model, dict) else {}
             sel = (model_meta.get("id") or load_settings().get("selected_model") or "")
@@ -5082,6 +5092,7 @@ def wake_mode(startup=None, maintenance=None):
                     cron_agent.set_model(sel, provider=provider)
                 except Exception as e:
                     print(f"[CRON] set_model({sel!r}) failed: {e}")
+                    return {"status": "failed", "message": "Could not select the scheduled task model."}
             cron_agent._disable_hierarchy_for_turn = True
             # Linked conversation (optional): load its history so context
             # carries across scheduled runs, and append this run's exchange so
@@ -5101,7 +5112,8 @@ def wake_mode(startup=None, maintenance=None):
                 print(f"[CRON] conversation {conversation_id}: loaded "
                       f"{len(history)} messages for context")
                 if scheduled_execution is not None:
-                    reply = cron_agent.run_scheduled(
+                    reply = scheduled_tasks.run_cancellable_occurrence(
+                        cron_agent,
                         task_text,
                         scheduled_execution,
                         terminal_turn=True,
@@ -5126,7 +5138,8 @@ def wake_mode(startup=None, maintenance=None):
             else:
                 cron_agent.reset()  # each scheduled run is a fresh, one-shot turn
                 if scheduled_execution is not None:
-                    reply = cron_agent.run_scheduled(
+                    reply = scheduled_tasks.run_cancellable_occurrence(
+                        cron_agent,
                         task_text,
                         scheduled_execution,
                         terminal_turn=True,
@@ -5166,6 +5179,8 @@ def wake_mode(startup=None, maintenance=None):
                     "message": "linked conversation not found; ran unlinked",
                 }
             return {"status": terminal_state or "blocked_verified"}
+        except scheduled_tasks.ScheduledOccurrenceCancelled:
+            return {"status": "user_cancelled"}
         except Exception as e:
             print(f"[CRON] task error: {e}")
             return {"status": "failed", "message": str(e)}
@@ -5210,6 +5225,14 @@ def wake_mode(startup=None, maintenance=None):
 
     cron_manager = CronManager(run_cron_task, notify_task=notify_cron_task)
     unsubscribe_cron_wake = scheduled_tasks.add_change_callback(cron_manager.wake)
+    def notify_paired_settings(key: str) -> None:
+        if key in {"cron_jobs", "language", "time_format", "ui_theme", "show_capsule", "desktop_autostart_enabled"}:
+            url = _SERVER_DESKTOP_SETTINGS_URL
+            if key == "desktop_autostart_enabled":
+                url += "?startup=1"
+            _notify_mobile_state_changed(url, "desktop-settings")
+
+    unsubscribe_paired_settings = add_setting_change_listener(notify_paired_settings)
     def _tool_attempt_lifecycle_tick(expected_interval: float) -> None:
         try:
             from osia.tool_attempts import get_tool_attempt_coordinator
@@ -5328,6 +5351,7 @@ def wake_mode(startup=None, maintenance=None):
             wake_detector.stop,
             cron_manager.stop,
             unsubscribe_cron_wake,
+            unsubscribe_paired_settings,
             heartbeat_monitor.stop,
         ]
         if stop_manual_hotkey:

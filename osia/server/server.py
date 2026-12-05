@@ -29,7 +29,8 @@ Protocol (JSON over WebSocket, port 8765):
     {"type": "delete_api_fallback_key", "provider": "...", "index": int}             # remove the fallback key at index from settings.json api_key_fallbacks
     {"type": "set_setting",          "key": "...", "value": ...}       # set one whitelisted key in config/settings.json
                                                                        #   (heavy_chain/medium_chain map onto ai_hierarchy.{heavy,medium})
-    {"type": "get_config"}                                             # request the safe config snapshot (settings/status metadata, personality, skills)
+    {"type": "get_config", "include_desktop_general": true}             # paired settings and task instructions; optional native autostart status
+    {"type": "cancel_scheduled_occurrence", "task_id": "...", "occurrence_id": "..."}  # stop this run; acknowledgement in config.cron_cancel_result
     {"type": "set_personality",      "text": "..."}                    # save the personality document (~/.osia/personality.md)
     {"type": "set_skill",            "name": "...", "enabled": true, "text": "..."}  # update a skill's enabled flag and/or prose (both optional)
     {"type": "create_skill",         "name": "..."}                    # create a new skill from the template (starts enabled)
@@ -5494,6 +5495,7 @@ def _build_config_snapshot() -> dict:
     from osia import personality
     cfg = load_settings()
     cfg.pop("cron_jobs_conflict", None)
+    cfg.pop("cron_cancel_result", None)
     cfg.pop("desktop_permission_decisions", None)
     try:
         from osia import scheduled_tasks
@@ -5520,6 +5522,7 @@ def _build_config_snapshot() -> dict:
     cfg["chat_slash_extensions"] = 1
     cfg["conversation_control"] = True
     cfg["conversation_context_compaction"] = True
+    cfg["desktop_general_available"] = True
     cfg["slash_reasoning_model_options"] = True
     try:
         from osia.slash_commands import safe_availability_overlay
@@ -5692,6 +5695,20 @@ async def internal_mobile_catalogue_changed(request: Request):
         return {"ok": False, "error": "forbidden"}
     await _broadcast_mobile_catalogue(refresh_account=False)
     return {"ok": True, "clients": len(_WS_CLIENTS)}
+
+
+@app.post("/internal/desktop_settings_changed")
+async def internal_desktop_settings_changed(request: Request):
+    """Forward changes from the GUI-owned scheduler and general settings."""
+    if not request.client or request.client.host not in ("127.0.0.1", "::1", "localhost"):
+        return {"ok": False, "error": "forbidden"}
+    if _WS_CLIENTS:
+        cfg = await asyncio.to_thread(_build_config_snapshot)
+        if request.query_params.get("startup") == "1":
+            from osia.utils.assets import autostart_enabled
+            cfg["desktop_autostart_enabled"] = await asyncio.to_thread(autostart_enabled)
+        await _broadcast_config({"type": "config", "config": cfg})
+    return {"ok": True}
 
 
 @app.post("/internal/chatgpt_account_changed")
@@ -7002,7 +7019,10 @@ def _server_run_cron_task(
     global _SERVER_CRON_AGENT
     from osia.agent import OSIAAgent, clean_response
     from osia.config import load_settings
+    from osia import scheduled_tasks
 
+    if scheduled_execution and scheduled_tasks.occurrence_stop_requested(scheduled_execution):
+        return {"status": "user_cancelled"}
     if _SERVER_CRON_AGENT is None:
         _SERVER_CRON_AGENT = OSIAAgent()
     agent = _SERVER_CRON_AGENT
@@ -7016,6 +7036,7 @@ def _server_run_cron_task(
             agent.set_model(selected_model, provider=provider)
         except Exception as e:
             print(f"[OSIA Server CRON] set_model({selected_model!r}) failed: {e}")
+            return {"status": "failed", "message": "Could not select the scheduled task model."}
 
     conversation_stale = False
     terminal_turn_id = str(
@@ -7034,7 +7055,8 @@ def _server_run_cron_task(
         if conv is not None:
             history = conv.get("messages") or []
             if scheduled_execution is not None:
-                reply = agent.run_scheduled(
+                reply = scheduled_tasks.run_cancellable_occurrence(
+                    agent,
                     task_text,
                     scheduled_execution,
                     terminal_turn=True,
@@ -7075,7 +7097,8 @@ def _server_run_cron_task(
         else:
             agent.reset()
             if scheduled_execution is not None:
-                reply = agent.run_scheduled(
+                reply = scheduled_tasks.run_cancellable_occurrence(
+                    agent,
                     task_text,
                     scheduled_execution,
                     terminal_turn=True,
@@ -7096,14 +7119,14 @@ def _server_run_cron_task(
                 "message": "linked conversation not found; ran unlinked",
             }
         if scheduled_execution is not None:
-            from osia import scheduled_tasks
-
             blocked = scheduled_tasks.scheduled_execution_block_state(
                 scheduled_execution
             )
-            if blocked:
+            if blocked and blocked != "user_cancelled":
                 return {"status": "failed", "message": blocked}
         return {"status": terminal_state or "blocked_verified"}
+    except scheduled_tasks.ScheduledOccurrenceCancelled:
+        return {"status": "user_cancelled"}
     except Exception as e:
         print(f"[OSIA Server CRON] task error: {e}")
         traceback.print_exc()
@@ -7471,28 +7494,10 @@ async def websocket_endpoint(ws: WebSocket):
         mobile_device_id = device_id
         return True
 
-    unsubscribe_scheduled_tasks = None
     unsubscribe_api_key_changes = None
     unsubscribe_setting_changes = None
     unsubscribe_memory_changes = None
     unsubscribe_account_changes = None
-    try:
-        from osia import scheduled_tasks as _scheduled_tasks
-
-        def _scheduled_tasks_changed() -> None:
-            try:
-                cfg = _build_config_snapshot()
-                asyncio.run_coroutine_threadsafe(
-                    _broadcast_config({"type": "config", "config": cfg}), loop
-                )
-            except Exception as e:
-                print(f"[OSIA Server] scheduled-task config broadcast failed: {e}")
-
-        unsubscribe_scheduled_tasks = _scheduled_tasks.add_change_callback(
-            _scheduled_tasks_changed
-        )
-    except Exception as e:
-        print(f"[OSIA Server] scheduled-task broadcast hook unavailable: {e}")
     # Per-session state.
     # ``session_history`` is the OpenAI-format message list (sans system
     # prompt) handed to the agent each turn. ``active_conv_id`` is the
@@ -9757,12 +9762,35 @@ async def websocket_endpoint(ws: WebSocket):
             # --- Config snapshot (mobile "OSIA / Personality / Skills" screen) ---
             # get_config returns the safe PC config in one frame: settings and
             # presence/count metadata, hierarchy chains, personality, and skills.
+            if msg_type == "cancel_scheduled_occurrence":
+                from osia import scheduled_tasks
+
+                task_id, occurrence_id = msg.get("task_id"), msg.get("occurrence_id")
+                try:
+                    result = await asyncio.to_thread(
+                        scheduled_tasks.cancel_scheduled_occurrence, task_id, occurrence_id,
+                    )
+                except OSError:
+                    result = {"ok": False, "code": scheduled_tasks.ERROR_STORAGE}
+                cfg = await asyncio.to_thread(_build_config_snapshot)
+                cfg["cron_cancel_result"] = {
+                    "ok": result["ok"],
+                    "task_id": task_id, "occurrence_id": occurrence_id,
+                    "code": result.get("code"),
+                }
+                await out.send_json({"type": "config", "config": cfg})
+                continue
+
             if msg_type == "get_config":
                 try:
                     # Built by the shared _build_config_snapshot() so an
                     # unsolicited config PUSH (the MCP mirror, Fix 2) ships the
                     # EXACT same shape this request/response path does.
                     cfg = await asyncio.to_thread(_build_config_snapshot)
+                    if msg.get("include_desktop_general") is True:
+                        from osia.utils.assets import autostart_enabled
+
+                        cfg["desktop_autostart_enabled"] = await asyncio.to_thread(autostart_enabled)
                     await out.send_json({"type": "config", "config": cfg})
                     await _send_pending_cron_notifications(out)
                     print(
@@ -11581,11 +11609,6 @@ async def websocket_endpoint(ws: WebSocket):
                     unsubscribe()
                 except Exception:
                     pass
-        if unsubscribe_scheduled_tasks is not None:
-            try:
-                unsubscribe_scheduled_tasks()
-            except Exception:
-                pass
         # WOR-62: DETACH any in-flight streaming turn for this connection
         # instead of cancelling it. Cancelling raised CancelledError inside the
         # turn (at the ``await asyncio.to_thread(...)`` agent run) BEFORE it

@@ -317,14 +317,21 @@ def load_persisted_terminal_result(
     ):
         result["execution_trace"] = execution_trace
     try:
-        from osia.document_artifacts import normalize_references
-
-        artifact_refs = normalize_references(reservation.get("artifact_refs"))
+        artifact_refs = _final_artifact_references(reservation.get("artifact_refs"))
     except Exception:
         artifact_refs = []
     if artifact_refs:
         result["artifact_refs"] = artifact_refs
     return result
+
+
+def _final_artifact_references(values) -> list[dict]:
+    # Loading the document store can scan conversation history at startup.
+    # Text-only reservations and Stop should never incur that work.
+    if not isinstance(values, list) or not values:
+        return []
+    from osia.document_artifacts import normalize_references
+    return normalize_references(values)
 
 
 def _as_float(value: object) -> float:
@@ -3155,11 +3162,10 @@ class TurnTerminalityController:
     ) -> None:
         """Durably bind sanitized UI/evidence metadata to the reserved final."""
 
-        from osia.document_artifacts import normalize_references
         from osia.execution_trace import validate_persisted_trace
 
         safe_trace = validate_persisted_trace(execution_trace)
-        safe_artifacts = normalize_references(artifact_refs)
+        safe_artifacts = _final_artifact_references(artifact_refs)
         with self._lock, self._process_lock():
             self._refresh()
             reservation = self._state.get("final_reservation")
@@ -3181,7 +3187,7 @@ class TurnTerminalityController:
                 and existing_trace != safe_trace
             ):
                 raise ValueError("final execution trace is immutable")
-            existing_artifacts = normalize_references(
+            existing_artifacts = _final_artifact_references(
                 reservation.get("artifact_refs")
             )
             if (
