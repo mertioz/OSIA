@@ -63,6 +63,11 @@ class ReleaseEntry:
 
 _RELEASES = (
     ReleaseEntry(
+        version="0.9.283", released_on="2026-12-05", public=True,
+        changes_en=("Set a daily start window for each scheduled task on Desktop or paired Mobile. Tasks due outside the window wait for it to open, using the PC’s local time.",),
+        changes_fr=("Définissez une plage horaire pour chaque tâche planifiée depuis le bureau ou le mobile associé. Une tâche due en dehors de la plage attend sa prochaine ouverture, selon l’heure locale du PC.",),
+    ),
+    ReleaseEntry(
         version="0.9.282", released_on="2026-12-02", public=True,
         changes_en=("OSIA’s original code, documentation, logo and visual assets are now available under Apache License 2.0. The downloads include the license and attribution notices.",),
         changes_fr=("Le code, la documentation, le logo et les visuels originaux d’OSIA sont désormais sous licence Apache 2.0. Les téléchargements incluent la licence et les notices d’attribution.",),

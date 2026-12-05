@@ -309,6 +309,7 @@ def canonical_task_definition(job: dict[str, Any]) -> dict[str, Any]:
         "conversation_binding": _conversation_binding(job.get("conversation_id")),
         "desired_enabled": bool(job.get("desired_enabled", job.get("enabled", False))),
         "execution_mode": str(job.get("execution_mode") or "agent"),
+        **({"run_window": job["run_window"]} if job.get("run_window") is not None else {}),
     }
 
 
@@ -1425,6 +1426,7 @@ def cron_jobs_revision(jobs: Any) -> str:
             "desired_enabled": bool(job.get("desired_enabled", job.get("enabled", False))),
             "conversation_id": str(job.get("conversation_id") or ""),
             "model": _model_identity(job),
+            **({"run_window": job["run_window"]} if job.get("run_window") is not None else {}),
         }
         for job in (jobs if isinstance(jobs, list) else [])
         if isinstance(job, dict)
@@ -1438,6 +1440,8 @@ def replace_scheduled_tasks_from_settings(
     expected_cron_jobs_revision: str | None = None,
 ) -> dict[str, Any]:
     """Normalize a whole settings-list write while preserving metadata."""
+
+    from osia.cron import parse_run_window
 
     try:
         if not isinstance(jobs, list):
@@ -1464,6 +1468,10 @@ def replace_scheduled_tasks_from_settings(
             for incoming in jobs:
                 if not isinstance(incoming, dict):
                     continue
+                try:
+                    parse_run_window(incoming.get("run_window"))
+                except ValueError as exc:
+                    raise ScheduledTaskError(ERROR_VALIDATION, str(exc)) from exc
                 incoming_id = str(incoming.get("id") or "").strip()
                 previous = existing_by_id.get(incoming_id)
                 if previous is None:
@@ -1474,6 +1482,8 @@ def replace_scheduled_tasks_from_settings(
                             "conversation_id", "model", "timezone",
                         ) if key in incoming
                     }
+                    if incoming.get("run_window") is not None:
+                        raw["run_window"] = copy.deepcopy(incoming["run_window"])
                     raw["source"] = source_default
                     clean, _changed = _normalize_existing_job(
                         raw,
@@ -1495,6 +1505,11 @@ def replace_scheduled_tasks_from_settings(
                         continue
                     if key in incoming:
                         candidate[key] = copy.deepcopy(incoming.get(key))
+                if "run_window" in incoming:
+                    if incoming["run_window"] is None:
+                        candidate.pop("run_window", None)
+                    else:
+                        candidate["run_window"] = copy.deepcopy(incoming["run_window"])
                 if "model" in incoming and not (
                     redacted_round_trip and not _model_identity(incoming)["id"]
                 ):
@@ -2052,6 +2067,8 @@ def record_scheduled_occurrence(
 def sanitized_mobile_jobs(jobs: Any = None) -> list[dict[str, Any]]:
     """Project user-editable settings for the authenticated paired client."""
 
+    from osia.cron import parse_run_window, parse_schedule
+
     source = _load_normalized_jobs() if jobs is None else [
         dict(item) for item in jobs if isinstance(item, dict)
     ]
@@ -2059,13 +2076,13 @@ def sanitized_mobile_jobs(jobs: Any = None) -> list[dict[str, Any]]:
     for job in source:
         public = _public_task(job)
         schedule = str(job.get("schedule") or "")
-        try:
-            from osia.cron import parse_schedule
-
-            if parse_schedule(schedule) is None:
-                schedule = ""
-        except Exception:
+        if parse_schedule(schedule) is None:
             schedule = ""
+        window = job.get("run_window")
+        try:
+            parse_run_window(window)
+        except ValueError:
+            window = None
         timezone_name = str(job.get("timezone") or "")
         try:
             ZoneInfo(timezone_name)
@@ -2093,6 +2110,7 @@ def sanitized_mobile_jobs(jobs: Any = None) -> list[dict[str, Any]]:
             "conversation_id": job.get("conversation_id") or None,
             "schedule": schedule,
             "timezone": timezone_name,
+            "run_window": window,
             "enabled": public["enabled"],
             "desired_enabled": bool(job.get("desired_enabled", public["enabled"])),
             "model": model,

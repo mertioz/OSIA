@@ -5505,9 +5505,11 @@ def _build_config_snapshot() -> dict:
             jobs = []
         cfg["cron_jobs"] = scheduled_tasks.sanitized_mobile_jobs(jobs)
         cfg["cron_jobs_revision"] = scheduled_tasks.cron_jobs_revision(jobs)
+        cfg["cron_run_window_supported"] = True
     except Exception:
         cfg["cron_jobs"] = []
         cfg["cron_jobs_revision"] = ""
+        cfg["cron_run_window_supported"] = False
     cfg["reasoning"] = _normalize_mobile_reasoning_setting(cfg.get("reasoning"))
     cfg["mcp_servers"] = _sanitize_mobile_mcp_servers(cfg.get("mcp_servers"))
     try:

@@ -1068,6 +1068,32 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Scheduled tasks changed elsewhere. The list was refreshed. Please reapply your edit.",
         "fr": "Les tâches planifiées ont changé ailleurs. La liste a été actualisée. Réappliquez votre modification.",
     },
+    "cron.run_window": {
+        "en": "Limit start hours", "fr": "Limiter les heures de départ",
+        "zh": "限制启动时段", "ja": "開始時間帯を制限",
+        "de": "Startzeit begrenzen", "es": "Limitar el horario de inicio",
+    },
+    "cron.run_window_start": {
+        "en": "From", "fr": "De", "zh": "开始", "ja": "開始",
+        "de": "Von", "es": "Desde",
+    },
+    "cron.run_window_end": {
+        "en": "Until", "fr": "Jusqu’à", "zh": "结束", "ja": "終了",
+        "de": "Bis", "es": "Hasta",
+    },
+    "cron.run_window_help": {
+        "en": "Uses the PC’s local time. If an occurrence is due outside these hours, it waits until the window opens.",
+        "fr": "Heure locale du PC. Une tâche due en dehors de la plage attend sa prochaine ouverture.",
+        "zh": "使用电脑本地时间。到期时若不在时段内，任务会等待下次开放。",
+        "ja": "PC の現地時刻を使用します。時間帯外に期限が来たタスクは次の開始時刻まで待機します。",
+        "de": "Es gilt die Ortszeit des PCs. Aufgaben außerhalb des Zeitfensters warten bis zum nächsten Beginn.",
+        "es": "Usa la hora local del PC. Las tareas previstas fuera del horario esperan hasta la siguiente apertura.",
+    },
+    "cron.run_window_invalid": {
+        "en": "Choose different start and end times.", "fr": "Choisissez des heures de début et de fin différentes.",
+        "zh": "请选择不同的开始和结束时间。", "ja": "開始と終了には異なる時刻を選択してください。",
+        "de": "Wählen Sie unterschiedliche Start- und Endzeiten.", "es": "Elige horas de inicio y fin diferentes.",
+    },
     "cron.model_invalid": {
         "en": "Choose a valid model.",
         "fr": "Choisissez un modÃ¨le valide.",

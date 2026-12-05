@@ -270,6 +270,7 @@ def test_stale_mobile_cron_write_returns_fresh_config_without_deleting_jobs(tmp_
             original = frame["config"]
             assert original["cron_jobs"] == []
             assert original["cron_jobs_revision"]
+            assert original["cron_run_window_supported"] is True
             created = scheduled_tasks.create_scheduled_task(
                 instruction="Return desktop status",
                 schedule={"type": "interval", "every": 5, "unit": "minutes"},
@@ -297,6 +298,20 @@ def test_stale_mobile_cron_write_returns_fresh_config_without_deleting_jobs(tmp_
             assert not fresh["cron_jobs"][0].get("task_redacted")
             assert [job["id"] for job in scheduled_tasks.scheduler_jobs_snapshot()] == [created["task_id"]]
 
+            window = {"start": "22:00", "end": "03:00"}
+            socket.send_json({
+                "type": "set_setting",
+                "key": "cron_jobs",
+                "value": [{**fresh["cron_jobs"][0], "run_window": window}],
+                "expected_cron_jobs_revision": fresh["cron_jobs_revision"],
+            })
+            assert socket.receive_json() == {"type": "status", "status": "done"}
+            while (frame := socket.receive_json()).get("type") != "config":
+                assert frame.get("status") != "error", frame
+            saved = frame["config"]
+            assert saved["cron_jobs"][0]["run_window"] == window
+            assert saved["cron_jobs_revision"] != fresh["cron_jobs_revision"]
+
             from osia.utils import assets
             monkeypatch.setattr(assets, "autostart_enabled", lambda: True)
             socket.send_json({"type": "get_config", "include_desktop_general": True})
@@ -319,3 +334,12 @@ def test_stale_mobile_cron_write_returns_fresh_config_without_deleting_jobs(tmp_
                 assert response["ok"] is expected
                 snapshot = frame["config"]["cron_jobs"][0]
                 assert snapshot["enabled"] and snapshot["cancel_requested"] is expected
+                assert snapshot["run_window"] == window
+
+        with client.websocket_connect("/ws") as socket:
+            socket.send_json({"type": "auth", "token": "test-only", "event_cursors": {}})
+            socket.send_json({"type": "get_config"})
+            while (frame := socket.receive_json()).get("type") != "config":
+                pass
+            assert frame["config"]["cron_jobs_revision"] == saved["cron_jobs_revision"]
+            assert frame["config"]["cron_jobs"][0]["run_window"] == window

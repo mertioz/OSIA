@@ -36,7 +36,7 @@ import qrcode
 from PySide6.QtCore import (
     Qt, QEvent, Signal, Slot, QTimer, QPropertyAnimation, QEasingCurve, QPoint,
     QRect, QRectF, QPointF, QSize, QFileSystemWatcher, QVariantAnimation,
-    QParallelAnimationGroup, QUrl, QProcess, QThreadPool,
+    QParallelAnimationGroup, QUrl, QProcess, QThreadPool, QTime,
 )
 from PySide6.QtGui import (
     QColor, QPainter, QFont, QPainterPath, QGuiApplication, QPen, QPixmap, QIcon,
@@ -49,7 +49,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QFileDialog, QComboBox,
     QButtonGroup, QTabBar, QGridLayout, QDialog, QTextEdit, QInputDialog, QLayout, QMenu,
     QToolTip, QMessageBox, QTextBrowser, QBoxLayout, QListView, QListWidgetItem,
-    QStyle, QStyleOptionButton, QStylePainter, QStyledItemDelegate,
+    QStyle, QStyleOptionButton, QStylePainter, QStyledItemDelegate, QCheckBox, QTimeEdit,
 )
 from shiboken6 import isValid
 
@@ -7224,6 +7224,44 @@ class _SettingsPanel(QWidget):
             bottom.addWidget(value_input)
         v.addLayout(bottom)
 
+        window_row = QHBoxLayout()
+        window_row.setSpacing(6)
+        window = job.get("run_window")
+        window = window if isinstance(window, dict) else {}
+        limit_hours = QCheckBox(i18n.t("cron.run_window"))
+        limit_hours.setChecked(bool(window))
+        limit_hours.setToolTip(i18n.t("cron.run_window_help"))
+        start_time = QTime.fromString(str(window.get("start") or ""), "HH:mm")
+        end_time = QTime.fromString(str(window.get("end") or ""), "HH:mm")
+        start = QTimeEdit(start_time if start_time.isValid() else QTime(9, 0))
+        end = QTimeEdit(end_time if end_time.isValid() else QTime(18, 0))
+        separator = QLabel("–")
+        window_row.addWidget(limit_hours)
+        for field, label_key in ((start, "cron.run_window_start"), (end, "cron.run_window_end")):
+            field.setDisplayFormat("h:mm AP" if timefmt.use_12h() else "HH:mm")
+            field.setAccessibleName(i18n.t(label_key))
+            field.setToolTip(i18n.t(label_key))
+            field.setKeyboardTracking(False)
+        for widget in (start, separator, end):
+            widget.setVisible(limit_hours.isChecked())
+            window_row.addWidget(widget)
+        window_row.addStretch()
+        v.addLayout(window_row)
+
+        def save_window() -> None:
+            limited = limit_hours.isChecked()
+            for widget in (start, separator, end):
+                widget.setVisible(limited)
+            value = {
+                "start": start.time().toString("HH:mm"),
+                "end": end.time().toString("HH:mm"),
+            }
+            self._on_cron_field(index, "run_window", value if limited else None)
+
+        limit_hours.toggled.connect(save_window)
+        start.timeChanged.connect(save_window)
+        end.timeChanged.connect(save_window)
+
         model_row = QHBoxLayout()
         model_row.setSpacing(6)
         model_label = QLabel(i18n.t("settings.model"))
@@ -7590,9 +7628,15 @@ class _SettingsPanel(QWidget):
 
     def _persist_cron(self) -> None:
         from osia import scheduled_tasks
+        from osia.cron import parse_run_window
 
         clean = []
         for job in self._cron_jobs:
+            try:
+                parse_run_window(job.get("run_window"))
+            except ValueError:
+                self._set_cron_error(i18n.t("cron.run_window_invalid"))
+                return
             if not self._valid_cron_model(job.get("model")):
                 self._set_cron_error(i18n.t("cron.model_invalid"))
                 return

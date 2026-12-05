@@ -35,7 +35,7 @@ import inspect
 import re
 import sys
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Callable
 
@@ -51,6 +51,37 @@ _UNIT_SECONDS = {
     "hour": 3600,
     "day": 86400,
 }
+
+
+def parse_run_window(value) -> tuple[time, time] | None:
+    """Read an optional daily window expressed in the PC's wall-clock time."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"start", "end"}:
+        raise ValueError("Run window requires a start and end in 24-hour HH:MM format.")
+    start, end = value["start"], value["end"]
+    for wall_time in (start, end):
+        if not isinstance(wall_time, str) or not re.fullmatch(
+            r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", wall_time
+        ):
+            raise ValueError("Run window requires a start and end in 24-hour HH:MM format.")
+    if start == end:
+        raise ValueError("Run window start and end must be different.")
+    return time.fromisoformat(start), time.fromisoformat(end)
+
+
+def _run_window_is_open(value, now: datetime) -> bool:
+    try:
+        window = parse_run_window(value)
+    except ValueError:
+        return False
+    if window is None:
+        return True
+    start, end = window
+    local_time = now.time()
+    if start < end:
+        return start <= local_time < end
+    return local_time >= start or local_time < end
 
 
 def parse_schedule(spec: str) -> dict | None:
@@ -141,6 +172,7 @@ def _job_signature(job: dict) -> tuple:
         str(job.get("definition_hash", "")),
         int(job.get("authorization_revision", 0) or 0),
         str(job.get("id", "")),
+        job.get("run_window"),
     )
 
 
@@ -420,6 +452,8 @@ class CronManager:
             spec = parse_schedule(job.get("schedule", ""))
             if spec is None:
                 continue
+            if not _run_window_is_open(job.get("run_window"), now):
+                continue
 
             if self._is_due(spec, st, now):
                 launched = self._fire(
@@ -560,6 +594,7 @@ class CronManager:
             print(f"[CRON] authorization blocked before dispatch: {blocked_status}")
             return False
         current_job = preflight.get("job")
+        run_window = None
         if isinstance(current_job, dict):
             if signature is not None and _job_signature(current_job) != signature:
                 # The next tick will evaluate the edited job's own due time.
@@ -574,6 +609,9 @@ class CronManager:
             original_request_id = (
                 current_job.get("original_request_id") or original_request_id
             )
+            run_window = current_job.get("run_window")
+            if not _run_window_is_open(run_window, now):
+                return False
         # If another scheduled task is still running, leave this job's timing
         # state UNTOUCHED so it stays "due" and retries on the next tick. We must
         # NOT mark it done here: a daily "at HH:MM" run blocked at its fire time
@@ -728,7 +766,9 @@ class CronManager:
                     last_error="authorization_stale",
                 )
                 return False
-            next_run_at = self._next_run_after(schedule, now)
+            next_run_at = self._next_run_after(
+                schedule, now, scheduled_for=scheduled_for if run_window else None,
+            )
             # Keep the original due time for a one-shot until it is disabled.
             # A failed final write must not re-arm the same occurrence in memory.
             timing = {} if one_shot else {"next_run_at": next_run_at, "next_run_schedule": schedule}
@@ -768,13 +808,20 @@ class CronManager:
             start_gate.set()
 
     @staticmethod
-    def _next_run_after(schedule: str, now: datetime) -> str | None:
+    def _next_run_after(
+        schedule: str, now: datetime, *, scheduled_for: datetime | None = None,
+    ) -> str | None:
         try:
             from osia.scheduled_tasks import next_run_at_for_schedule
 
             spec = parse_schedule(schedule)
             if spec and spec.get("kind") == "once":
                 return None
+            if scheduled_for is not None and spec and spec["kind"] == "day_interval_at":
+                # Deferring a launch past midnight must preserve its calendar cadence.
+                period = timedelta(days=spec["days"])
+                next_run = scheduled_for + (max(0, (now - scheduled_for) // period) + 1) * period
+                return next_run.isoformat(timespec="minutes")
             return next_run_at_for_schedule(schedule, after=now)
         except Exception:
             return None

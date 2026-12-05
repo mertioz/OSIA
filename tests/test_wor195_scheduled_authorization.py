@@ -499,6 +499,64 @@ def cron_workers(monkeypatch):
     join()
 
 
+def test_due_job_waits_for_window_without_losing_its_calendar_cadence(
+    scheduled_runtime, cron_workers, monkeypatch,
+):
+    monkeypatch.setattr(scheduled_tasks, "_now", lambda: datetime(2026, 12, 5, 12))
+    saved = scheduled_tasks.replace_scheduled_tasks_from_settings([{
+        "task": "Return desktop status",
+        "schedule": "every 2 days at 23:30",
+        "enabled": True,
+        "run_window": {"start": "08:00", "end": "10:00"},
+    }])
+    assert saved["ok"]
+    job = saved["jobs"][0]
+    executed = []
+    manager = cron.CronManager(
+        lambda task, *_args: executed.append(task) or {"status": "success_verified"}
+    )
+    manager._check_jobs(datetime(2026, 12, 5, 23, 30))
+    manager._check_jobs(datetime(2026, 12, 6, 7, 59))
+    assert not executed
+    assert _current(job["id"])["next_run_at"] == "2026-12-05T23:30"
+
+    manager._check_jobs(datetime(2026, 12, 6, 8))
+    cron_workers()
+    assert executed == [job["task"]]
+    assert _current(job["id"])["next_run_at"] == "2026-12-07T23:30"
+
+
+@pytest.mark.parametrize("hour, minute, allowed", [(21, 59, False), (22, 0, True), (0, 0, True), (3, 0, False)])
+def test_overnight_window_includes_start_and_excludes_end(hour, minute, allowed):
+    assert cron._run_window_is_open(
+        {"start": "22:00", "end": "03:00"}, datetime(2026, 12, 5, hour, minute),
+    ) is allowed
+
+
+def test_older_settings_clients_keep_window_and_invalid_edits_are_atomic(scheduled_runtime):
+    created = _create_sensitive()
+    initial_revision = scheduled_tasks.cron_jobs_revision([created])
+    window = {"start": "22:00", "end": "03:00"}
+    edited = scheduled_tasks.replace_scheduled_tasks_from_settings(
+        [{"id": created["id"], "run_window": window}],
+        expected_cron_jobs_revision=initial_revision,
+    )
+    assert edited["ok"] and edited["cron_jobs_revision"] != initial_revision
+    assert scheduled_tasks.sanitized_mobile_jobs(edited["jobs"])[0]["run_window"] == window
+    legacy = scheduled_tasks.replace_scheduled_tasks_from_settings([{"id": created["id"]}])
+    assert legacy["jobs"][0]["run_window"] == window
+    invalid = scheduled_tasks.replace_scheduled_tasks_from_settings(
+        [{"id": created["id"], "enabled": False, "run_window": {"start": "08:00", "end": "08:00"}}],
+    )
+    assert invalid["code"] == scheduled_tasks.ERROR_VALIDATION
+    assert _current(created["id"])["enabled"]
+    assert _current(created["id"])["run_window"] == window
+    removed = scheduled_tasks.replace_scheduled_tasks_from_settings(
+        [{"id": created["id"], "run_window": None}],
+    )
+    assert removed["ok"] and "run_window" not in removed["jobs"][0]
+
+
 @pytest.mark.parametrize("stage", ["admission", "finalization"])
 def test_job_write_failure_does_not_strand_the_scheduler(
     scheduled_runtime, cron_workers, monkeypatch, stage,
