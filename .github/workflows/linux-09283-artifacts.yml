@@ -1,0 +1,62 @@
+name: Build OSIA Linux 0.9.283
+
+on:
+  push:
+    branches: [codex/osia-0.9.283-linux-build]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      OSIA_RELEASE_COMMIT: a8988953d4b8819717b9d1a14c8323135967d418
+    steps:
+      - name: Check out the release source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: a8988953d4b8819717b9d1a14c8323135967d418
+          persist-credentials: false
+      - name: Set up native build dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = "$OSIA_RELEASE_COMMIT"
+          test -z "$(git status --porcelain)"
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc g++ curl xz-utils libegl1 libgl1 libxcb-cursor0 libxkbcommon-x11-0 xvfb xauth
+      - name: Build the installer and portable archive
+        run: |
+          root="$RUNNER_TEMP/osia-linux-release"
+          python3 -I -B scripts/scan_secrets.py --osia-only
+          bash packaging/linux/prepare_runtime.sh "$root/runtime" "$root/reports"
+          bash packaging/linux/build_linux.sh "$root/runtime" "$root/reports" "$root/installer"
+          "$root/runtime/bundle/python/bin/python3.12" -I -B packaging/portable/build_unix.py "$root/runtime/bundle" "$root/portable"
+          (cd "$root/installer" && sha256sum --check OSIA-Linux-x86_64.tar.xz.sha256)
+          (cd "$root/portable" && sha256sum --check OSIA.tar.xz.sha256)
+          python3 - "$root" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          for name in ('installer/linux-build-metadata.json', 'portable/portable-metadata.json'):
+              metadata = json.loads((root / name).read_text())
+              assert metadata['sourceCommit'] == os.environ['OSIA_RELEASE_COMMIT']
+              assert metadata['version'] == '0.9.283' and metadata['releaseSequence'] == 2026120501
+              assert metadata['installerId'] == 'space.osia.desktop.linux.v1'
+          PY
+      - name: Launch the extracted portable runtime
+        run: |
+          root="$RUNNER_TEMP/osia-linux-release"
+          mkdir "$root/extracted"
+          tar -xJf "$root/portable/OSIA.tar.xz" -C "$root/extracted"
+          xvfb-run -a python3 packaging/portable/smoke.py "$root/extracted/OSIA/OSIA" --check-login
+      - name: Save verified packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: OSIA-Linux-0.9.283-x64
+          path: |
+            ${{ runner.temp }}/osia-linux-release/installer/
+            ${{ runner.temp }}/osia-linux-release/portable/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 5
