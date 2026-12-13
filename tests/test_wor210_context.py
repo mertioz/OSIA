@@ -26,6 +26,7 @@ from osia.conversation_context import (
 )
 from osia.main import _persist_agent_delta
 from osia.server import server
+from osia.turn_context import resolve_turn_context
 
 
 def _artifact(suffix: str) -> dict:
@@ -288,16 +289,14 @@ def test_c_desktop_document_turn_persists_visible_text_and_opaque_reference():
             {"role": "assistant", "content": "Résumé sûr.", "_document_private": True},
         ],
         last_run_artifacts=[ref],
-        turn_context=SimpleNamespace(
-            language="fr", mode="single", allowed_languages=("fr",),
-        ),
+        turn_context=resolve_turn_context("source.pdf", client_locale="fr"),
     )
     original_dir = conversations.CONVERSATIONS_DIR
     with tempfile.TemporaryDirectory(prefix="osia-wor210-") as temp_dir:
         conversations.CONVERSATIONS_DIR = Path(temp_dir)
         try:
             conv = conversations.create_conversation()
-            _persist_agent_delta(
+            assert _persist_agent_delta(
                 conv["id"], agent, 0, user_display_text="source.pdf",
             )
             stored = conversations.get_conversation(conv["id"])
@@ -414,19 +413,13 @@ def test_e_receipt_contains_metadata_only_and_server_persists_artifact_reference
     assert "sensitive-id" not in receipt_text
 
     ref = _artifact("d")
-    meta = {
-        "request_id": "req-safe",
-        "client_request_id": "req-safe",
-        "turn_id": "turn-safe",
-        "user_message_id": "user-safe",
-        "assistant_message_id": "assistant-safe",
-        "_artifact_refs": [ref],
-    }
     original_dir = conversations.CONVERSATIONS_DIR
     with tempfile.TemporaryDirectory(prefix="osia-wor210-server-") as temp_dir:
         conversations.CONVERSATIONS_DIR = Path(temp_dir)
         try:
             conv = conversations.create_conversation()
+            meta = server._new_turn_meta(conv["id"], "req-safe")
+            meta["_artifact_refs"] = [ref]
             assert server._persist_accepted_user_message(conv["id"], "question", meta)
             assert server._persist_completed_assistant_message(
                 conv["id"], "answer", meta,
@@ -437,6 +430,8 @@ def test_e_receipt_contains_metadata_only_and_server_persists_artifact_reference
         finally:
             conversations.CONVERSATIONS_DIR = original_dir
     assert stored["messages"][-1]["_artifact_refs"][0]["document_id"] == ref["document_id"]
+    assert stored["messages"][-1]["_turn_id"] == meta["turn_id"]
+    assert stored["messages"][-1]["_model_id"] == meta["model_id"]
 
 
 def test_f_private_artifact_rehydrates_after_restart_without_source_reread(

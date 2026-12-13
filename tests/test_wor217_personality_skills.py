@@ -253,12 +253,14 @@ class _FakeAccountClient:
     def __init__(self) -> None:
         self.starts: list[dict] = []
         self.turns = 0
+        self.turn_inputs: list[dict] = []
 
     def start_or_resume_conversation(self, **kwargs):
         self.starts.append(copy.deepcopy(kwargs))
         return f"thread-{len(self.starts)}"
 
     def run_turn(self, **kwargs):
+        self.turn_inputs.append(kwargs)
         self.turns += 1
         return TurnResult(
             text=f"reply-{self.turns}",
@@ -269,7 +271,7 @@ class _FakeAccountClient:
         )
 
 
-def test_chatgpt_account_invalidates_thread_when_effective_system_changes():
+def test_chatgpt_account_applies_updated_system_to_the_same_conversation():
     client = _FakeAccountClient()
     provider = ChatGPTAccountProvider(client)
     provider.complete(
@@ -304,9 +306,14 @@ def test_chatgpt_account_invalidates_thread_when_effective_system_changes():
             {"role": "user", "content": "three"},
         ],
     )
-    assert len(client.starts) == 2
+    assert len(client.starts) == 1
     assert "WOR217_SYSTEM_A" in client.starts[0]["base_instructions"]
-    assert "WOR217_SYSTEM_B" in client.starts[1]["base_instructions"]
+    assert [turn["thread_id"] for turn in client.turn_inputs] == ["thread-1"] * 3
+    assert not client.turn_inputs[1].get("application_context")
+    updated = client.turn_inputs[2]
+    assert "WOR217_SYSTEM_B" in updated["application_context"]
+    assert "WOR217_SYSTEM_A" not in updated["application_context"]
+    assert updated["text"] == "three"
 
 
 def test_skill_validation_dependency_dedup_reload_and_change_invalidation(

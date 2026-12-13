@@ -453,13 +453,17 @@ def get_system_prompt(
     from osia.tool_contracts import (
         current_tool_surface,
         replace_static_tool_prompt_section,
-        static_tool_prompt_block,
     )
     from osia.slash_commands import current_chat_commands, current_control_disabled
 
     chat_directives = current_chat_commands()
     surface = current_tool_surface()
-    body = replace_static_tool_prompt_section(SYSTEM_PROMPT_CORE)
+    compact_tools = False
+    if provider and model and provider != "chatgpt_account":
+        from osia.conversation_context import resolve_context_limit
+
+        compact_tools = resolve_context_limit(provider, model) <= 32_768
+    body = replace_static_tool_prompt_section(SYSTEM_PROMPT_CORE, compact=compact_tools)
     if model and provider:
         body = f"OSIA model: {model} ({provider}).\n\n" + body
     body += (

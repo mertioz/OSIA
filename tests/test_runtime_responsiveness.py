@@ -1,6 +1,7 @@
 """Runtime speedups preserve tool availability, streaming safety and context."""
 from dataclasses import replace
 import copy
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -125,6 +126,66 @@ def test_static_prompt_follows_current_inventory_and_contracts(monkeypatch):
     assert "fixture_first(" not in empty and "fixture_second(" not in empty
     current.append(replace(original, name="fixture_first"))
     assert tool_contracts.static_tool_prompt_block() == first
+
+
+def test_short_window_prompt_preserves_the_full_registry_and_each_constraint():
+    full = tool_contracts.static_tool_prompt_block()
+    compact = tool_contracts.static_tool_prompt_block(compact=True)
+    assert len(compact.encode()) < len(full.encode())
+    assert tool_contracts.static_tool_prompt_block() == full
+    header = compact.splitlines()[2]
+    defaults, _ = json.JSONDecoder().raw_decode(header.split("fields: ", 1)[1])
+    definitions = json.loads(compact.split("against this block. ", 1)[1])["$defs"]
+
+    def expand(node):
+        if isinstance(node, dict):
+            if "$ref" in node:
+                return expand(definitions[node["$ref"].rsplit("/", 1)[1]])
+            return {k: expand(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [expand(v) for v in node]
+        return node
+
+    specs = tool_contracts.effective_static_tool_specs()
+    lines = [line for line in compact.splitlines() if line.startswith("- ")]
+    assert len(lines) == len(specs)
+    for spec, line in zip(specs, lines):
+        assert line.startswith(f"- {spec.name}(")
+        assert f"effect={spec.side_effect.name}" in line
+        if spec.preconditions:
+            assert f"pre={spec.preconditions[0]}" in line
+        if "; object_schema=" in line:
+            schema = {**defaults, **json.loads(line.split("; object_schema=", 1)[1])}
+        else:
+            schema = json.loads(line.split("; input_schema=", 1)[1])
+        assert expand(schema) == spec.input_schema, spec.name
+
+
+def test_short_window_holds_an_objective_and_tools_without_changing_user_text(monkeypatch):
+    from osia import conversation_context, personality
+    from osia.mcp_client import registry
+
+    monkeypatch.setattr(personality, "load_personality", lambda: "Small-window persona")
+    monkeypatch.setattr(personality, "load_enabled_skills_text", lambda: "Enabled skill")
+    monkeypatch.setattr(registry, "mcp_tool_prompt_block", lambda: "Connected tool fixture")
+    monkeypatch.setattr(conversation_context, "resolve_context_limit", lambda *_: 32_768)
+    prompt = agent.get_system_prompt("fr", "local-test", "ollama")
+    user_text = "Compare these entries. " + "Nouvelle entrée. " * 120
+    messages = [
+        {"role": "system", "content": prompt},
+        {"role": "user", "_internal": True, "content": "Context for this turn. " * 50},
+        {"role": "user", "content": user_text},
+    ]
+    result = build_context(messages, provider="ollama", model="local-test")
+    assert result.receipt["compaction_strategy"] == "full_history"
+    assert result.receipt["estimated_tokens_after"] <= result.receipt["input_budget"]
+    assert result.messages[-1]["content"].endswith(user_text)
+    for part in ("Small-window persona", "Enabled skill", "Connected tool fixture"):
+        assert result.messages[0]["content"].count(part) == 1
+    monkeypatch.setattr(conversation_context, "resolve_context_limit", lambda *_: 131_072)
+    large = agent.get_system_prompt("fr", "local-test", "ollama")
+    assert tool_contracts.static_tool_prompt_block() in large
+    assert len(large) > len(prompt)
 
 
 @pytest.mark.parametrize("provider,force_compaction", [("deepseek", False), ("deepseek", True), ("chatgpt_account", False)])

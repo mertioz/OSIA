@@ -2765,7 +2765,7 @@ _static_prompt_cache: dict[str, str] = {}
 _static_prompt_cache_lock = threading.Lock()
 
 
-def static_tool_prompt_block(lang: str = "en") -> str:
+def static_tool_prompt_block(lang: str = "en", *, compact: bool = False) -> str:
     """Render compact canonical signatures from the authoritative registry."""
 
     del lang
@@ -2774,7 +2774,7 @@ def static_tool_prompt_block(lang: str = "en") -> str:
     # by all of its inputs, including nested schemas and conversation options.
     # Registry rebinding or an in-place schema edit therefore takes effect
     # immediately; no tool visibility, dispatch or private prompt is cached.
-    cache_key = json.dumps([
+    cache_key = ("compact:" if compact else "full:") + json.dumps([
         (spec.name, spec.capability, spec.input_schema, spec.result_policy.value,
          spec.side_effect.name, spec.preconditions)
         for spec in specs
@@ -2788,6 +2788,16 @@ def static_tool_prompt_block(lang: str = "en") -> str:
         "## Available OSIA capabilities",
         "Only these turn capabilities exist. Arguments are top-level; unknown fields are rejected.",
     ]
+    object_defaults = {"type": "object", "additionalProperties": False, "maxProperties": 128}
+    if compact:
+        # A short local context can otherwise fill up before the first user
+        # message. Share only exact, repeated schema keys. No argument, tool
+        # or constraint is inferred from the request or dropped for space.
+        lines.append(
+            "Each object_schema includes these shared top-level fields: "
+            + json.dumps(object_defaults, separators=(",", ":"))
+            + ". input_schema is already complete. Results go to the model unless marked otherwise."
+        )
     for spec in specs:
         schema = spec.input_schema
         props = schema.get("properties") if isinstance(schema, dict) else {}
@@ -2839,12 +2849,24 @@ def static_tool_prompt_block(lang: str = "en") -> str:
         ]
         if spec.preconditions:
             contract.append("pre=" + spec.preconditions[0])
+        rendered_schema = schemas[spec.name]
+        schema_label = "input_schema"
+        if compact:
+            # The schema already carries the complete field names and types.
+            signature = "..." if props else ""
+            if output == "model":
+                contract.pop(0)
+            if all(rendered_schema.get(k) == v for k, v in object_defaults.items()):
+                schema_label = "object_schema"
+                rendered_schema = {
+                    k: v for k, v in rendered_schema.items() if k not in object_defaults
+                }
         # WOR-301: confirmation policies no longer gate dispatch, so the
         # catalogue must not advertise one to the model.
         lines.append(
             f"- {spec.name}({signature}): {capability}; " + "; ".join(contract)
-            + "; input_schema=" + json.dumps(
-                schemas[spec.name], ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            + f"; {schema_label}=" + json.dumps(
+                rendered_schema, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
             )
         )
     if definitions:
@@ -2937,7 +2959,9 @@ def _prompt_schema_type(schema: Any) -> str:
     }.get(kind, "value")
 
 
-def replace_static_tool_prompt_section(body: str, lang: str = "en") -> str:
+def replace_static_tool_prompt_section(
+    body: str, lang: str = "en", *, compact: bool = False,
+) -> str:
     del lang
     start = (
         "## Available Capabilities"
@@ -2955,7 +2979,7 @@ def replace_static_tool_prompt_section(body: str, lang: str = "en") -> str:
         return body
     return (
         body[:start_index]
-        + static_tool_prompt_block()
+        + static_tool_prompt_block(compact=compact)
         + "\n\n"
         + body[end_index:]
     )
