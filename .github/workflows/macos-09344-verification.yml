@@ -23,7 +23,7 @@ jobs:
       - name: Verify the exact archive and signed app
         run: |
           cd "$RUNNER_TEMP/release"
-          shasum -a 256 -c OSIA.tar.gz.sha256
+          echo "e0c47139e4d25c1d4f096c9486708a9f200073f2a4c65d85c4360b27955ff8a0  OSIA.tar.gz" | shasum -a 256 -c
           test "$(python3 -c 'import json;print(json.load(open("portable-metadata.json"))["sourceCommit"])')" = 781ced6c9b242e80fd8d4bec877bae40e3c5fa7d
           mkdir -p "$HOME/Applications/OSIA release QA"
           tar -xzf OSIA.tar.gz -C "$HOME/Applications/OSIA release QA"
@@ -52,6 +52,19 @@ jobs:
                   raise
           module.wait_ready=wait_ready
           for sequence in range(3):
+              if sequence:
+                  import socket, subprocess
+                  deadline=time.monotonic()+145
+                  while True:
+                      try:
+                          with socket.socket() as test:
+                              test.bind(('127.0.0.1',8765))
+                          break
+                      except OSError:
+                          if time.monotonic()>deadline:
+                              subprocess.run(['lsof','-nP','-iTCP:8765'])
+                              raise
+                          time.sleep(2)
               print('Cold launch',sequence+1,flush=True)
               module.smoke(Path(sys.argv[1]).resolve(strict=True),check_login=sequence==2)
               time.sleep(3)
