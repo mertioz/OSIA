@@ -18,6 +18,11 @@ def test_mobile_config_snapshot_contains_presence_metadata_only(monkeypatch):
         "selected_model_provider": "openai",
         "selected_model": "gpt-5.5",
         "ui_theme": "azure",
+        "unused_private_extension": provider_secret,
+        "api_fallbacks": {"openai": {"primary": provider_secret}},
+        "oauth_tokens": {"provider": provider_secret},
+        "mobile_token": provider_secret,
+        "desktop_permission_decisions": {"private": provider_secret},
         "api_key_fallbacks": {"openai": [fallback_secret, "second-secret"]},
         "mcp_servers": [
             {
@@ -27,6 +32,12 @@ def test_mobile_config_snapshot_contains_presence_metadata_only(monkeypatch):
                 "auth_type": "token",
                 "env": {"GITHUB_TOKEN": mcp_secret},
                 "headers": {"Authorization": f"Bearer {mcp_secret}"},
+                "unknown_private_field": mcp_secret,
+                "token_env": "CUSTOM_CREDENTIAL",
+                "extra_env": {
+                    "CUSTOM_CREDENTIAL": mcp_secret, "custom_credential": mcp_secret,
+                    "SERVICE_API_KEY": mcp_secret, "REGION": "west",
+                },
             }
         ],
         "cron_jobs": [],
@@ -59,6 +70,10 @@ def test_mobile_config_snapshot_contains_presence_metadata_only(monkeypatch):
     assert snapshot["api_keys_set"]["openai"] is True
     assert snapshot["api_keys_set"]["mcp:github"] is True
     assert snapshot["api_key_fallbacks_set"] == {"openai": [True, True]}
+    assert snapshot["mcp_servers"][0]["extra_env"] == {"REGION": "west"}
+    assert snapshot["mcp_servers"][0]["token_env"] == "CUSTOM_CREDENTIAL"
+    assert settings["mcp_servers"][0]["extra_env"]["CUSTOM_CREDENTIAL"] == mcp_secret
+    assert "unused_private_extension" not in snapshot
     assert snapshot["stt_local_models_available"] == ["small"]
     assert "personal_browser_preference" not in snapshot
     assert "personal_browser_instance_hint" not in snapshot

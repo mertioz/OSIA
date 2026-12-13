@@ -5088,15 +5088,46 @@ def _mcp_status_frame(server_id=None) -> dict:
 
 _LEGACY_GMAIL_MCP_HOST = "gmailmcp.googleapis.com"
 _NATIVE_GMAIL_REST_ID = "gmail-rest"
-_MOBILE_MCP_SERVER_SECRET_KEYS = {
-    "access_token",
-    "clientSecret",
-    "client_secret",
-    "oauth_client_secret",
-    "oauth_token",
-    "refresh_token",
-    "token",
-}
+_MOBILE_MCP_FIELDS = frozenset({
+    "id", "name", "transport", "command", "args", "url", "auth_type",
+    "enabled", "token_env", "extra_env", "custom", "hidden",
+    "temporarily_unavailable", "oauth_no_dcr", "oauth_scopes",
+    "oauth_token_endpoint_auth_method", "oauth_issuer",
+    "oauth_authorization_endpoint", "oauth_token_endpoint",
+})
+
+# The shared settings file can also contain older releases' private fields
+# and user-defined endpoint overrides. Only project the paired product fields.
+_PAIRED_SETTINGS = frozenset({
+    "selected_model", "selected_model_provider", "chatgpt_account_model",
+    "chatgpt_account_feature_enabled", "anthropic_workspace_id",
+    "tts_provider", "tts_voice", "desktop_speech_enabled", "stt_provider",
+    "stt_fallback_provider", "stt_local_model", "stt_groq_model",
+    "language", "ui_theme", "show_capsule", "time_format",
+    "ai_hierarchy_enabled", "reasoning", "liveapi_enabled", "liveapi_provider",
+    "liveapi_model", "wake_word_enabled", "heartbeat_enabled",
+    "heartbeat_interval_minutes", "heartbeat_interval_seconds", "heartbeat_checks",
+    "lan_direct_v1", "webrtc_direct_v1", "skills_enabled", "skills_state_revision",
+    "island_shape", "island_dock_side",
+})
+
+
+def _public_mcp_definition(server: dict) -> dict:
+    """Keep only configuration fields. Token environment names carry no value."""
+    entry = {key: value for key, value in server.items() if key in _MOBILE_MCP_FIELDS}
+    entry["env"] = {}
+    if "extra_env" in entry:
+        extras = entry["extra_env"]
+        entry["extra_env"] = {
+            name: value for name, value in extras.items()
+            if isinstance(name, str) and isinstance(value, str)
+            and name.casefold() != str(entry.get("token_env") or "").casefold()
+            and not re.search(
+                r"(?:^|[_-])(?:token|secret|password|passwd|api[_-]?key|authorization|cookie|private[_-]?key)$",
+                name, re.IGNORECASE,
+            )
+        } if isinstance(extras, dict) else {}
+    return entry
 
 
 def _gmail_rest_config_snapshot() -> dict:
@@ -5396,11 +5427,7 @@ def _sanitize_mobile_mcp_servers(servers) -> list:
     for server in servers:
         if not isinstance(server, dict):
             continue
-        entry = dict(server)
-        entry["env"] = {}
-        entry.pop("headers", None)
-        for key in _MOBILE_MCP_SERVER_SECRET_KEYS:
-            entry.pop(key, None)
+        entry = _public_mcp_definition(server)
         if _is_legacy_gmail_mcp_server(entry):
             if legacy_seen:
                 continue
@@ -5465,18 +5492,15 @@ def _build_config_snapshot() -> dict:
     keys are represented only by configured-status metadata. Synchronous file
     reads — callers run it OFF the event loop where possible. May raise; callers
     handle (``get_config`` already wraps it)."""
-    from osia.config import load_settings, load_api_keys, get_setting
+    from osia.config import load_settings, load_api_keys
     from osia import personality
-    cfg = load_settings()
-    cfg.pop("cron_jobs_conflict", None)
-    cfg.pop("cron_cancel_result", None)
-    cfg.pop("cron_write_result", None)
+    settings = load_settings()
+    cfg = {key: value for key, value in settings.items() if key in _PAIRED_SETTINGS}
     cfg["cron_write_receipts"] = True
-    cfg.pop("desktop_permission_decisions", None)
     try:
         from osia import scheduled_tasks
 
-        jobs = cfg.get("cron_jobs")
+        jobs = settings.get("cron_jobs")
         if not isinstance(jobs, list):
             jobs = []
         cfg["cron_jobs"] = scheduled_tasks.sanitized_mobile_jobs(jobs)
@@ -5487,7 +5511,7 @@ def _build_config_snapshot() -> dict:
         cfg["cron_jobs_revision"] = ""
         cfg["cron_run_window_supported"] = False
     cfg["reasoning"] = _normalize_mobile_reasoning_setting(cfg.get("reasoning"))
-    cfg["mcp_servers"] = _sanitize_mobile_mcp_servers(cfg.get("mcp_servers"))
+    cfg["mcp_servers"] = _sanitize_mobile_mcp_servers(settings.get("mcp_servers"))
     try:
         from osia.voice.model_inventory import available_whisper_model_sizes
 
@@ -5515,7 +5539,7 @@ def _build_config_snapshot() -> dict:
             "connectors": [],
         }
     # Mobile can manage fallback slots without receiving their credential values.
-    raw_fallbacks = get_setting("api_key_fallbacks", {})
+    raw_fallbacks = settings.get("api_key_fallbacks", {})
     if isinstance(raw_fallbacks, dict):
         cfg["api_key_fallbacks_set"] = {
             str(provider): [bool(key) for key in keys]
@@ -5524,15 +5548,13 @@ def _build_config_snapshot() -> dict:
         }
     else:
         cfg["api_key_fallbacks_set"] = {}
-    cfg.pop("api_key_fallbacks", None)
-    # Desktop-only capsule position is meaningless to the phone.
-    cfg.pop("island_x", None)
-    cfg.pop("island_y", None)
     # Mirror the two hierarchy chains under the flat names the mobile app writes
     # back via set_setting, so the round-trip is symmetric.
-    hierarchy = cfg.get("ai_hierarchy") or {}
-    cfg["heavy_chain"] = list(hierarchy.get("heavy") or [])
-    cfg["medium_chain"] = list(hierarchy.get("medium") or [])
+    hierarchy = settings.get("ai_hierarchy")
+    for level in ("heavy", "medium"):
+        chain = hierarchy.get(level) if isinstance(hierarchy, dict) else None
+        cfg[f"{level}_chain"] = [s for s in chain if isinstance(s, str)] if isinstance(chain, list) else []
+    cfg["ai_hierarchy"] = {"heavy": cfg["heavy_chain"], "medium": cfg["medium_chain"]}
     personality_selection = personality.resolve_personality()
     cfg["personality"] = personality_selection.text
     cfg["personality_id"] = personality_selection.identifier
@@ -9589,14 +9611,13 @@ async def websocket_endpoint(ws: WebSocket):
                         # secret here even if it sends one (upholds the WOR-44
                         # secret-storage contract; mirrors the desktop
                         # _mcp_upsert_server, which writes env={} and no headers).
-                        clean = []
-                        if isinstance(setting_value, list):
-                            for s in setting_value:
-                                if isinstance(s, dict) and s.get("id"):
-                                    e = dict(s)
-                                    e["env"] = {}
-                                    e.pop("headers", None)
-                                    clean.append(e)
+                        if not isinstance(setting_value, list) or not all(
+                            isinstance(s, dict) and isinstance(s.get("id"), str) and s["id"].strip()
+                            for s in setting_value
+                        ):
+                            await out.send_json({"type": "status", "status": "error"})
+                            continue
+                        clean = [_public_mcp_definition(s) for s in setting_value]
                         set_setting("mcp_servers", clean)
                         logged_detail = f"{len(clean)} server(s)"
                     elif setting_key == "reasoning":
