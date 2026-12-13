@@ -73,39 +73,6 @@ _SYSTEM_PROMPT_RE = re.compile(
     r"(?:regles|r\u00e8gles) absolues|absolute rules)\b"
 )
 
-_SCHEDULE_OBJECT_RE = re.compile(
-    r"\b(?:scheduled tasks?|schedules?|reminders?|cron jobs?|crons?|"
-    r"taches? planifiees?|taches? programmees?|rappels?)\b"
-)
-_SCHEDULE_CREATE_RE = re.compile(
-    r"\b(?:remind me|set (?:me )?(?:a )?reminder|"
-    r"create (?:a )?(?:scheduled task|reminder)|"
-    r"rappelle(?:-moi| moi)|planifie(?:-moi)?|programme-moi)\b|"
-    r"(?:^|\b(?:please|to|me|you)\s+)schedule\b"
-)
-_EXPLICIT_TEMPORAL_RE = re.compile(
-    r"\b(?:every|each)\s+(?:(?:\d+|one|two|three)\s+)?"
-    r"(?:minutes?|hours?|days?|weeks?|months?)\b|"
-    r"\b(?:daily|hourly|weekly|monthly)\b|"
-    r"\b(?:tomorrow|tonight)\s+(?:at\s+)?\d{1,2}(?::\d{2})?\b|"
-    r"\bin\s+\d+\s+(?:minutes?|hours?|days?|weeks?)\b|"
-    r"\b(?:tous les|toutes les|chaque)\s+"
-    r"(?:(?:\d+|un|une|deux|trois)\s+)?"
-    r"(?:minutes?|heures?|jours?|semaines?|mois)\b|"
-    r"\bquotidiennement\b|"
-    r"\b(?:demain|ce soir)\s+(?:a\s+)?\d{1,2}(?:h\d{0,2}|:\d{2})?\b|"
-    r"\bdans\s+\d+\s+(?:minutes?|heures?|jours?|semaines?)\b"
-)
-_SCHEDULE_LIST_RE = re.compile(
-    r"\b(?:list|show|display|what|which|liste|affiche|montre|quels?|quelles?)\b"
-)
-_SCHEDULE_UPDATE_RE = re.compile(
-    r"\b(?:update|change|edit|modify|reschedule|move|postpone|"
-    r"mets? a jour|change|modifie|replanifie|decale|reporte)\b"
-)
-_SCHEDULE_DELETE_RE = re.compile(
-    r"\b(?:delete|remove|cancel|stop|supprime|annule|arrete)\b"
-)
 _SCHEDULE_FAILURE_WORDS = (
     "not scheduled",
     "could not schedule",
@@ -1030,7 +997,6 @@ def _normalize_existing_job(
         clean["authorization_revision"] = 0
         clean["definition_hash"] = expected_hash
         clean["enabled"] = False
-        changed = True
     elif legacy_schema:
         clean["schema_version"] = SCHEDULED_TASK_SCHEMA_VERSION
         clean["task_revision"] = 1
@@ -2001,6 +1967,66 @@ def _scheduled_occurrence_identity(execution: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def recover_interrupted_occurrences() -> list[dict[str, Any]]:
+    """Settle orphaned markers while holding the exclusive scheduler lock.
+
+    The worker cannot dispatch before the timing write commits. An admission
+    alone can be retried. After that write an interruption proves neither
+    failure nor success, even if Stop was requested just before the exit.
+    """
+    from osia.cron import parse_schedule
+
+    changed = False
+    with config.settings_transaction():
+        jobs = _load_normalized_jobs()
+        for index, job in enumerate(jobs):
+            if job.get("execution_state") != RUNNING and job.get("last_status") != RUNNING:
+                continue
+            changed = True
+            active = job.pop("active_occurrence_id", None)
+            job.pop("cancel_requested_occurrence_id", None)
+            job["execution_state"] = ""
+            job["updated_at"] = _iso()
+            occurrence = job.get("last_occurrence_id")
+            if job.get("last_status") != RUNNING:
+                continue  # interrupted before the worker's dispatch gate opened
+            job["last_status"] = "outcome_unknown"
+            job["last_error"] = ""
+            if not occurrence or (active and active != occurrence):
+                continue
+            if job.get("last_occurrence_revision", job["task_revision"]) != job["task_revision"]:
+                continue  # the user has since changed the task
+            identity = _scheduled_occurrence_identity({**job, "occurrence_id": occurrence})
+            records = list(job.get("occurrence_records") or [])
+            record = next((
+                item for item in reversed(records)
+                if isinstance(item, dict) and all(item.get(k) == v for k, v in identity.items())
+            ), None)
+            if record is None:
+                records.append({**identity, "outcome": "outcome_unknown", "recorded_at": _iso()})
+                job["occurrence_records"] = records[-_MAX_EXECUTION_RECORDS:]
+            else:
+                # The process may have exited between saving the result and
+                # clearing the active marker. Retain the proven terminal fact.
+                job["last_status"] = {
+                    "success_verified": "success_verified",
+                    "cancelled_proven": "user_cancelled",
+                    "blocked_execution": "blocked_verified",
+                    "completed_unverified": "completed_unverified",
+                    "failed_before_dispatch": "error",
+                }.get(record.get("outcome"), "outcome_unknown")
+            spec = parse_schedule(job.get("schedule"))
+            if spec and spec["kind"] == "once" and job.get("enabled"):
+                job["desired_enabled"] = job["enabled"] = False
+                job["definition_hash"] = task_definition_hash(job)
+                jobs[index] = _bump_execution_revision(job, increment_task_revision=True)
+        if changed:
+            _save_jobs(jobs)
+    if changed:
+        _notify_changed()
+    return jobs
+
+
 def scheduled_occurrence_recorded(execution: dict[str, Any], job: dict[str, Any]) -> bool:
     """Check a terminal record for the same scheduled occurrence and revision."""
     identity = _scheduled_occurrence_identity(execution)
@@ -2152,14 +2178,18 @@ def claims_scheduled_task_saved(text: str) -> bool:
     success_patterns = (
         r"^\s*(?:scheduled|planifie|programme)[.!]?\s*$",
         r"\b(?:i(?:'ve| have)?|we(?:'ve| have)?) (?:successfully )?"
-        r"(?:scheduled|programmed|created|updated|deleted|set)\b",
+        r"(?:scheduled|programmed|created|updated|deleted|set) "
+        r"(?:(?:a|an|the|your|this|that|daily|weekly|new) )*"
+        r"(?:reminder|scheduled task|cron job)\b",
         r"\b(?:the|this|that|your|my) "
         r"(?:task|reminder|scheduled job|event) "
         r"(?:(?:has|have) been|was|is now) "
         r"(?:scheduled|programmed|created|updated|deleted|set)\b",
         r"\b(?:cron|task) created\b|\breminder set\b",
         r"\b(?:j['’ ]ai|nous avons) (?:bien )?"
-        r"(?:planifie|programme|cree|mis a jour|supprime)\b",
+        r"(?:planifie|programme|cree|mis a jour|supprime) "
+        r"(?:(?:un|une|le|la|ce|cette|votre|ton|ta|nouveau|nouvelle) )*"
+        r"(?:rappel|tache planifiee)\b",
         r"\bc['’ ]est (?:bien )?(?:planifie|programme)\b",
         r"\b(?:le|la|ce|cette|votre|vos|ton|ta|tes|mon|ma|mes) "
         r"(?:rappel|tache|taches|evenement) "
@@ -2167,54 +2197,6 @@ def claims_scheduled_task_saved(text: str) -> bool:
         r"(?:planifie|programme|cree|mis a jour|supprime)\b",
     )
     return any(re.search(pattern, folded) for pattern in success_patterns)
-
-
-def is_schedule_failure_response(text: str) -> bool:
-    """Return whether text reports a scheduling failure."""
-
-    folded = _fold_text(text)
-    return any(word in folded for word in _SCHEDULE_FAILURE_WORDS)
-
-
-def allows_scheduled_task_tool(text: str, tool_name: str) -> bool:
-    """Authorize a scheduler tool only for explicit scheduler intent.
-
-    Immediate sequencing words such as ``then``, ``after that`` and ``puis``
-    carry no scheduling meaning by themselves.  Creation is authorized by an
-    explicit reminder/scheduling command or a concrete future/recurring time;
-    management tools additionally require both the matching operation and a
-    scheduled-task/reminder noun.
-    """
-
-    folded = _fold_text(text)
-    if not folded:
-        return False
-    if tool_name == "create_scheduled_task":
-        return bool(
-            _SCHEDULE_CREATE_RE.search(folded)
-            or _EXPLICIT_TEMPORAL_RE.search(folded)
-        )
-    if not _SCHEDULE_OBJECT_RE.search(folded):
-        return False
-    if tool_name == "list_scheduled_tasks":
-        return bool(_SCHEDULE_LIST_RE.search(folded))
-    if tool_name == "update_scheduled_task":
-        return bool(_SCHEDULE_UPDATE_RE.search(folded))
-    if tool_name == "delete_scheduled_task":
-        return bool(_SCHEDULE_DELETE_RE.search(folded))
-    return False
-
-
-def looks_like_schedule_request(text: str) -> bool:
-    return any(
-        allows_scheduled_task_tool(text, tool_name)
-        for tool_name in (
-            "create_scheduled_task",
-            "list_scheduled_tasks",
-            "update_scheduled_task",
-            "delete_scheduled_task",
-        )
-    )
 
 
 def not_scheduled_response(lang: str = "en") -> str:

@@ -86,11 +86,11 @@ def _scheduled_execution_prompt(context: dict) -> str:
     }
     return (
         "[OSIA SCHEDULED EXECUTION CONTEXT]\n"
-        "The following message is the payload of an existing scheduled task "
-        "occurrence, not a new user request to create or manage a schedule. "
-        "Execute the payload now and return its result. Do not call "
-        "create_scheduled_task, list_scheduled_tasks, update_scheduled_task, "
-        "or delete_scheduled_task during this occurrence.\n"
+        "This is an occurrence of an existing scheduled task. Execute the "
+        "payload now and return its result. The trigger already exists. "
+        "Do not recreate it from the reminder wording or the recurrence "
+        "metadata. Only manage schedules if the payload explicitly asks "
+        "for that work.\n"
         f"Provenance: {json.dumps(provenance, ensure_ascii=True, sort_keys=True)}"
     )
 
@@ -13400,8 +13400,7 @@ class OSIAAgent:
 
         Normal user turns continue to use :meth:`run`.  The context is visible
         to the provider only for this call, is excluded from exported history,
-        and lets the tool loop restrict recursive scheduler mutations without
-        changing normal chat tool availability.
+        and distinguishes a timer firing from a new scheduling instruction.
         """
 
         context = dict(execution_context or {})
@@ -13766,23 +13765,14 @@ class OSIAAgent:
         _stream_emitted = {"v": False}
         provisional_sentences: list[str] = []
         visible_round_sentences: list[str] = []
-        schedule_guard_state = {
-            "ignored_unrelated_tool": False,
-            "failure_retry_used": False,
-            "buffered_sentences": [],
-        }
         if on_sentence is not None:
             def _on_sentence_cb(
                 _text,
                 _flag=_stream_emitted,
-                _schedule_state=schedule_guard_state,
             ):
                 parser_approved = isinstance(_text, ValidatedLiveAssistantChunk)
                 _text = self._redact_semantic_form_values(_text)
                 provisional_sentences.append(_text)
-                if _schedule_state["ignored_unrelated_tool"]:
-                    _schedule_state["buffered_sentences"].append(_text)
-                    return None
                 # Legacy/raw callbacks have not established whether a fragment
                 # belongs to public prose, a tool round or private reasoning.
                 # Only the parser's public chunks may be projected live.
@@ -13813,9 +13803,7 @@ class OSIAAgent:
         memory_save_tool_succeeded = False
         memory_request_retry_used = False
         memory_claim_retry_used = False
-        scheduled_task_tool_seen = False
         scheduled_task_tool_succeeded = False
-        scheduled_task_request_retry_used = False
         scheduled_task_claim_retry_used = False
         argument_repair_used = False
         argument_repair_active = False
@@ -13962,7 +13950,6 @@ class OSIAAgent:
             self._mark_document_private_history()
             provisional_sentences.clear()
             visible_round_sentences.clear()
-            schedule_guard_state["buffered_sentences"] = []
             reasoning_request = None
             reasoning_outcome_recorded = False
             provider_native_handoff = {}
@@ -14768,12 +14755,14 @@ class OSIAAgent:
                             _CURRENT_MODEL_METADATA.reset(model_token)
                         result = execution_record.result
                         is_error = execution_record.is_error
-                        scheduled_task_tool_seen = True
                         scheduled_result = (
                             _scheduled_tasks.parse_scheduled_task_tool_result(result)
                         )
                         if scheduled_result is not None:
-                            if scheduled_result.get("ok") is True:
+                            if (
+                                scheduled_result.get("ok") is True
+                                and tool_name != "list_scheduled_tasks"
+                            ):
                                 scheduled_task_tool_succeeded = True
                             elif scheduled_result.get("ok") is False:
                                 is_error = True
@@ -15331,10 +15320,6 @@ class OSIAAgent:
                 synthesis_instruction = localized_text(
                     "tools_complete_instruction", self.lang,
                 )
-                if schedule_guard_state["ignored_unrelated_tool"]:
-                    synthesis_instruction = localized_text(
-                        "schedule_ignored_instruction", self.lang,
-                    )
                 feedback_text = (
                     f"<tool_result>\n{feedback}\n</tool_result>\n"
                     f"{synthesis_instruction}"
@@ -15611,36 +15596,6 @@ class OSIAAgent:
                     continue
 
             if (
-                schedule_guard_state["ignored_unrelated_tool"]
-                and _scheduled_tasks.is_schedule_failure_response(content)
-            ):
-                print(
-                    "[WARN] Suppressing an unrelated scheduling failure from "
-                    "a non-scheduling turn."
-                )
-                if not schedule_guard_state["failure_retry_used"]:
-                    schedule_guard_state["failure_retry_used"] = True
-                    self.messages.append({
-                        "role": "assistant",
-                        "_internal": True,
-                        "content": content,
-                    })
-                    self.messages.append({
-                        "role": "user",
-                        "_internal": True,
-                        "content": (
-                            "The current user turn did not request scheduling. "
-                            "Your previous reply was therefore unrelated. Do "
-                            "not mention scheduling. Return one complete answer "
-                            "for the immediate request using only valid tool "
-                            "results from this turn."
-                        ),
-                    })
-                    continue
-                content = self._empty_response_fallback()
-                schedule_guard_state["buffered_sentences"] = []
-
-            if (
                 scheduled_execution is None
                 and not scheduled_task_tool_succeeded
                 and _scheduled_tasks.claims_scheduled_task_saved(content)
@@ -15660,42 +15615,11 @@ class OSIAAgent:
                         "role": "user",
                         "_internal": True,
                         "content": (
-                            "No scheduled-task tool result with ok=true exists "
-                            "for this turn, so no scheduled task was created, "
-                            "updated, or deleted. Do not claim scheduling "
-                            "success. If the current user message should change "
-                            "scheduled tasks, call the appropriate scheduled-task "
-                            "tool now; if not, answer plainly that it was not "
-                            "scheduled."
-                        ),
-                    })
-                    continue
-                content = _scheduled_tasks.not_scheduled_response(self.lang)
-
-            if (
-                scheduled_execution is None
-                and not scheduled_task_tool_seen
-                and not any_tool_executed
-                and _scheduled_tasks.looks_like_schedule_request(user_text)
-            ):
-                if not scheduled_task_request_retry_used:
-                    scheduled_task_request_retry_used = True
-                    self.messages.append({
-                        "role": "assistant",
-                        "_internal": True,
-                        "content": content,
-                    })
-                    self.messages.append({
-                        "role": "user",
-                        "_internal": True,
-                        "content": (
-                            "The current user message appears to ask OSIA to "
-                            "create, list, update, or delete a scheduled task. "
-                            "Scheduled tasks are only real if a scheduled-task "
-                            "tool is called and returns ok=true. If scheduling "
-                            "should happen, call the appropriate tool now. If the "
-                            "request is ambiguous, ask a clarifying question "
-                            "without claiming that anything was scheduled."
+                            "There is no confirmed OSIA scheduled-task change "
+                            "in this segment. A list result alone does not "
+                            "establish a change. Check the original request "
+                            "and the available results before reporting what "
+                            "happened or deciding on further action."
                         ),
                     })
                     continue

@@ -44,8 +44,6 @@ def scheduled_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(scheduled_tasks.config, "set_setting", fake_set)
     monkeypatch.setattr(scheduled_tasks.config, "SETTINGS_FILE", str(tmp_path / "settings.json"))
     monkeypatch.setattr(scheduled_tasks.config, "_ensure_config_dir", lambda: None)
-    monkeypatch.setattr(cron, "get_setting", fake_get)
-    monkeypatch.setattr(cron, "set_setting", fake_set)
     yield values
 
 
@@ -194,11 +192,12 @@ def test_disable_stops_the_scheduler_without_consuming_the_schedule(
     timing = {"next_run": datetime(2026, 7, 27, 12, 5)}
     launched = cron.CronManager(lambda *_args, **_kwargs: None)._fire(
         "Set volume to 25", "every 5 minutes", timing,
-        datetime(2026, 7, 27, 12, 5), task_id=created["id"], job_index=0,
+        datetime(2026, 7, 27, 12, 5), task_id=created["id"],
     )
     assert launched is False
     stored = next(job for job in values["cron_jobs"] if job["id"] == created["id"])
-    assert stored["last_status"] == "blocked_authorization"
+    assert stored["last_status"] == created["last_status"]
+    assert "authorization_status" not in stored
 
     # Re-enabling through an edit makes the exact new revision runnable again.
     reenabled = scheduled_tasks.update_scheduled_task(
@@ -232,6 +231,9 @@ def test_legacy_migration_and_unknown_schema_fail_closed(scheduled_runtime):
     assert jobs["cron_unknown_schema"]["schema_version"] == 999
     assert jobs["cron_corrupt_schema"]["enabled"] is False
     assert jobs["cron_corrupt_schema"]["schema_version"] == "bad"
+    # A disabled future schema must not rewrite settings and wake the owner
+    # indefinitely after its first normalization.
+    assert not scheduled_tasks._normalize_jobs(values["cron_jobs"])[1]
 
 
 def test_outcome_unknown_stays_factual_and_allows_current_and_later_occurrences(
@@ -760,6 +762,135 @@ def test_one_shot_is_not_relaunched_when_disabling_fails(
     else:
         assert runs == ["Return status"]
         assert job["occurrence_records"] == recorded
+
+
+@pytest.mark.parametrize("stage", ["admission", "dispatch", "record", "edit"])
+def test_restart_respects_the_dispatch_boundary_and_task_revision(
+    scheduled_runtime, cron_workers, stage, tmp_path, monkeypatch,
+):
+    now = datetime(2026, 7, 27, 12, 0)
+    due = now + timedelta(minutes=5)
+    job = scheduled_tasks.create_scheduled_task(
+        instruction="Check the original task",
+        schedule={"type": "once", "run_at": due.isoformat()}, now=now,
+    )["job"]
+    execution = cron._scheduled_execution_context(
+        task_id=job["id"], schedule=job["schedule"], scheduled_for=due,
+        signature=cron._job_signature(job), conversation_id=None, authorization=job,
+    )
+    assert scheduled_tasks.mark_scheduled_task_running(execution)
+    if stage != "admission":
+        assert scheduled_tasks.update_scheduled_occurrence_status(
+            execution, last_status="running", last_occurrence_id=execution["occurrence_id"],
+            last_occurrence_revision=job["task_revision"],
+        )
+    if stage == "record":
+        scheduled_tasks.record_scheduled_occurrence(execution, outcome="success_verified")
+    if stage == "edit":
+        assert scheduled_tasks.update_scheduled_task(
+            task_id=job["id"], instruction="Check the revised task",
+        )["ok"]
+
+    calls = []
+    manager = cron.CronManager(
+        lambda task, *_: calls.append(task) or {"status": "success_verified"}
+    )
+    monkeypatch.setattr(cron, "CONFIG_DIR", str(tmp_path))
+    assert manager._acquire_owner_lock()
+    try:
+        manager._check_jobs(due)
+        cron_workers()
+        manager._check_jobs(due + timedelta(minutes=1))
+        cron_workers()
+    finally:
+        manager._release_owner_lock()
+    expected = {"admission": [job["task"]], "edit": ["Check the revised task"]}
+    assert calls == expected.get(stage, [])
+    settled = _current(job["id"])
+    assert not settled["enabled"]
+    assert "active_occurrence_id" not in settled
+    status = "outcome_unknown" if stage == "dispatch" else "success_verified"
+    assert settled["last_status"] == status
+    assert [r["outcome"] for r in settled["occurrence_records"]] == [status]
+
+
+def test_recover_recurring_stop_does_not_invent_cancellation_or_lose_next_run(scheduled_runtime):
+    job = _create_sensitive()
+    execution = _execution(job, "occurrence:interrupted")
+    assert scheduled_tasks.mark_scheduled_task_running(execution)
+    # Older installs saved the dispatch marker without a separate revision.
+    assert scheduled_tasks.update_scheduled_occurrence_status(
+        execution, last_status="running", last_occurrence_id=execution["occurrence_id"],
+        next_run_at="2026-07-27T12:10",
+    )
+    assert scheduled_tasks.cancel_scheduled_occurrence(job["id"], execution["occurrence_id"])["ok"]
+    restored, = scheduled_tasks.recover_interrupted_occurrences()
+    assert restored["enabled"] and restored["next_run_at"] == "2026-07-27T12:10"
+    assert restored["last_status"] == "outcome_unknown"
+    assert "cancel_requested_occurrence_id" not in restored
+    assert "active_occurrence_id" not in scheduled_tasks.sanitized_mobile_jobs()[0]
+    assert scheduled_tasks.recover_interrupted_occurrences() == [restored]
+
+
+def test_slow_recurring_task_does_not_starve_an_older_deadline(
+    scheduled_runtime, cron_workers,
+):
+    first, second = _create_sensitive(25), _create_sensitive(35)
+    calls = []
+    manager = cron.CronManager(
+        lambda task, *_: calls.append(task) or {"status": "success_verified"}
+    )
+    now = datetime(2026, 7, 27, 12, 5)
+    manager._check_jobs(now)
+    cron_workers()
+    manager._check_jobs(now + timedelta(minutes=6))
+    cron_workers()
+    assert calls == [first["task"], second["task"]]
+
+
+def test_standby_waits_for_live_worker_and_takes_over_when_owner_exits(
+    scheduled_runtime, monkeypatch, tmp_path, capsys,
+):
+    monkeypatch.setattr(cron, "CONFIG_DIR", str(tmp_path))
+    first = _create_sensitive()
+    second = _create_sensitive(35)
+    entered, finish, took_over = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def run(task, *_):
+        calls.append(task)
+        entered.set()
+        finish.wait(5)
+        return {"status": "success_verified"}
+
+    def take_over(task, *_):
+        calls.append(task)
+        took_over.set()
+        return {"status": "success_verified"}
+
+    owner = cron.CronManager(run, tick_seconds=1)
+    standby = cron.CronManager(take_over, tick_seconds=1)
+    for job in scheduled_runtime["cron_jobs"]:
+        job["next_run_at"] = "2020-01-01T00:00"
+    try:
+        owner.start()
+        assert entered.wait(3)
+        owner.stop(timeout=0)
+        standby.start()
+        assert not took_over.wait(0.1)
+        assert _current(first["id"])["execution_state"] == "running"
+        finish.set()
+        owner.stop()
+        standby.wake()
+        assert took_over.wait(3)
+    finally:
+        finish.set()
+        owner.stop()
+        standby.stop()
+    assert calls == [first["task"], second["task"]]
+    assert _current(first["id"])["last_status"] == "success_verified"
+    assert _current(second["id"])["last_status"] == "success_verified"
+    assert first["task"] not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(("terminal", "outcome", "wire_status"), [

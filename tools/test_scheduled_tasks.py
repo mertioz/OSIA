@@ -6,7 +6,7 @@ from __future__ import annotations
 import copy
 import sys
 import tempfile
-import time
+import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +16,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from osia import conversations, scheduled_tasks
-from osia import cron as cron_module
 from osia.cron import CronManager, parse_schedule
 
 
@@ -53,33 +52,6 @@ def temporary_conversations():
             yield
         finally:
             conversations.CONVERSATIONS_DIR = orig_dir
-
-
-@contextmanager
-def in_memory_cron_runtime(initial=None):
-    store = {"cron_jobs": copy.deepcopy(initial or [])}
-    orig_get = cron_module.get_setting
-    orig_set = cron_module.set_setting
-    orig_scheduled_get = scheduled_tasks.config.get_setting
-    orig_scheduled_set = scheduled_tasks.config.set_setting
-
-    def fake_get(key, default=None):
-        return copy.deepcopy(store.get(key, default))
-
-    def fake_set(key, value):
-        store[key] = copy.deepcopy(value)
-
-    cron_module.get_setting = fake_get
-    cron_module.set_setting = fake_set
-    scheduled_tasks.config.get_setting = fake_get
-    scheduled_tasks.config.set_setting = fake_set
-    try:
-        yield store
-    finally:
-        cron_module.get_setting = orig_get
-        cron_module.set_setting = orig_set
-        scheduled_tasks.config.get_setting = orig_scheduled_get
-        scheduled_tasks.config.set_setting = orig_scheduled_set
 
 
 def check(label, condition):
@@ -485,31 +457,28 @@ def test_cron_notification_callback_and_status():
         "title": "Notify me",
         "task": "Return notification",
         "schedule": "every 1 minutes",
+        "next_run_at": "2026-07-06T12:00",
+        "next_run_schedule": "every 1 minutes",
         "enabled": True,
     }
     notifications = []
-    with in_memory_cron_runtime([job]) as store:
+    done = threading.Event()
+
+    def notify(**payload):
+        notifications.append(payload)
+        done.set()
+
+    with in_memory_cron_jobs([job]) as store:
         manager = CronManager(
-            lambda _task, _conv: {"status": "completed"},
-            notify_task=lambda **payload: notifications.append(payload),
+            lambda _task, _conv: {"status": "success_verified"},
+            notify_task=notify,
         )
-        launched = manager._fire(
-            "Return notification",
-            "every 1 minutes",
-            {},
-            datetime(2026, 7, 6, 12, 0),
-            job_index=0,
-            signature=("Return notification", "every 1 minutes"),
-            task_id="cron_test_notification",
-            title="Notify me",
-        )
-        check("cron fire launched", launched is True)
-        deadline = time.time() + 2.0
-        while not notifications and time.time() < deadline:
-            time.sleep(0.02)
+        manager._check_jobs(datetime(2026, 7, 6, 12, 0))
+        check("cron fire launched", done.wait(5))
         check("cron notification emitted", len(notifications) == 1)
-        check("cron notification status", notifications[0]["status"] == "completed")
-        check("cron job status updated", store["cron_jobs"][0]["last_status"] == "completed")
+        check("cron notification status", notifications[0]["status"] == "success_verified")
+        check("cron notification identity", notifications[0]["task_id"] == job["id"])
+        check("cron job status updated", store["cron_jobs"][0]["last_status"] == "success_verified")
 
 
 def test_cron_daily_next_run_prevents_poll_miss():
@@ -525,12 +494,14 @@ def test_cron_daily_next_run_prevents_poll_miss():
         "next_run_at": "2026-07-06T15:06",
         "next_run_schedule": "at 15:06",
     }
-    with in_memory_cron_runtime([job]) as store:
-        manager = CronManager(lambda task, conv, model=None: fired.append((task, conv, model)))
+    with in_memory_cron_jobs([job]) as store:
+        done = threading.Event()
+        manager = CronManager(
+            lambda task, conv, model=None: fired.append((task, conv, model)),
+            notify_task=lambda **_: done.set(),
+        )
         manager._check_jobs(datetime(2026, 7, 6, 15, 6, 10))
-        deadline = time.time() + 2.0
-        while not fired and time.time() < deadline:
-            time.sleep(0.02)
+        check("daily task settled", done.wait(5))
         check("daily fires after first late poll", len(fired) == 1)
         check("daily next run tomorrow", store["cron_jobs"][0]["next_run_at"] == "2026-07-07T15:06")
 
@@ -546,12 +517,14 @@ def test_cron_passes_model_and_legacy_without_model_runs():
         "next_run_at": "2026-07-06T12:00",
         "model": {"provider": "openai", "id": "gpt-5.5", "label": "GPT-5.5"},
     }
-    with in_memory_cron_runtime([with_model]):
-        manager = CronManager(lambda task, conv, model=None: fired.append((task, model)))
+    with in_memory_cron_jobs([with_model]):
+        done = threading.Event()
+        manager = CronManager(
+            lambda task, conv, model=None: fired.append((task, model)),
+            notify_task=lambda **_: done.set(),
+        )
         manager._check_jobs(datetime(2026, 7, 6, 12, 0))
-        deadline = time.time() + 2.0
-        while len(fired) < 1 and time.time() < deadline:
-            time.sleep(0.02)
+        check("model task settled", done.wait(5))
         check("model task fired", fired[0][1]["id"] == "gpt-5.5")
 
     fired.clear()
@@ -563,12 +536,14 @@ def test_cron_passes_model_and_legacy_without_model_runs():
         "enabled": True,
         "next_run_at": "2026-07-06T12:00",
     }
-    with in_memory_cron_runtime([legacy]):
-        manager = CronManager(lambda task, conv, model=None: fired.append((task, model)))
+    with in_memory_cron_jobs([legacy]):
+        done = threading.Event()
+        manager = CronManager(
+            lambda task, conv, model=None: fired.append((task, model)),
+            notify_task=lambda **_: done.set(),
+        )
         manager._check_jobs(datetime(2026, 7, 6, 12, 0))
-        deadline = time.time() + 2.0
-        while len(fired) < 1 and time.time() < deadline:
-            time.sleep(0.02)
+        check("legacy task settled", done.wait(5))
         check("legacy task fired without model", fired[0][1] is None)
 
 

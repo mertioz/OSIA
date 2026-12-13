@@ -39,7 +39,7 @@ from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Callable
 
-from osia.config import CONFIG_DIR, get_setting, set_setting, settings_transaction
+from osia.config import CONFIG_DIR
 from osia.notifications import scheduled_notification_outcome
 
 # How often the scheduler wakes to re-evaluate the job list. 20s keeps
@@ -300,6 +300,8 @@ class CronManager:
         self._notify_task = notify_task
         self._tick = max(1.0, float(tick_seconds))
         self._thread: threading.Thread | None = None
+        self._worker_thread: threading.Thread | None = None
+        self._lifecycle_lock = threading.Lock()
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._lock_handle = None
@@ -313,29 +315,24 @@ class CronManager:
 
     def start(self) -> None:
         """Start the scheduler thread (idempotent)."""
-        if self._thread and self._thread.is_alive():
-            return
-        if not self._acquire_owner_lock():
-            print("[CRON] scheduler not started; another process owns cron")
-            return
-        self._stop.clear()
-        self._wake.clear()
-        self._thread = threading.Thread(
-            target=self._loop, name="osia-cron", daemon=True
-        )
-        self._thread.start()
-        print("[CRON] scheduler started")
+        with self._lifecycle_lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop.clear()
+            self._wake.clear()
+            self._thread = threading.Thread(
+                target=self._loop, name="osia-cron", daemon=True
+            )
+            self._thread.start()
 
     def stop(self, timeout: float = 2.0) -> None:
         """Signal the scheduler to stop and wait briefly for it to exit."""
-        self._stop.set()
-        self._wake.set()
-        t = self._thread
-        if t and t.is_alive():
+        with self._lifecycle_lock:
+            self._stop.set()
+            self._wake.set()
+            t = self._thread
+        if t and t.is_alive() and threading.current_thread() not in (t, self._worker_thread):
             t.join(timeout=timeout)
-        self._thread = None
-        self._release_owner_lock()
-        print("[CRON] scheduler stopped")
 
     def wake(self) -> None:
         """Wake the scheduler so settings changes are observed immediately."""
@@ -411,26 +408,48 @@ class CronManager:
     # ── Main loop ─────────────────────────────────────────────────────────
 
     def _loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self._check_jobs(datetime.now())
-            except Exception as e:  # never let a bad job kill the scheduler
-                print(f"[CRON] tick error: {e}")
-            self._wake.wait(self._tick)
-            self._wake.clear()
+        # Both Desktop and the server may be open. The standby process must
+        # take over if the owner exits, including after a desktop-only restart.
+        try:
+            while True:
+                self._wake.clear()
+                if self._stop.is_set():
+                    break
+                try:
+                    if self._acquire_owner_lock() and not self._busy.is_set():
+                        self._check_jobs(datetime.now())
+                except Exception as e:  # retry transient storage errors on the next tick
+                    print(f"[CRON] tick error: {type(e).__name__}")
+                self._wake.wait(self._tick)
+        finally:
+            # A bounded stop() may return before a long-running task. Never
+            # let the standby recover a live occurrence as an interrupted one.
+            worker = self._worker_thread
+            if worker and worker.is_alive():
+                worker.join()
+            self._release_owner_lock()
 
     def _check_jobs(self, now: datetime) -> None:
-        try:
-            from osia.scheduled_tasks import scheduler_jobs_snapshot
+        from osia.scheduled_tasks import (
+            recover_interrupted_occurrences, scheduler_jobs_snapshot,
+        )
 
-            jobs = scheduler_jobs_snapshot()
-        except Exception:
-            jobs = get_setting("cron_jobs", []) or []
-        if not isinstance(jobs, list):
+        if self._busy.is_set() or self._stop.is_set():
             return
+        jobs = scheduler_jobs_snapshot()
+        # Only the exclusive scheduler owner, between workers, can establish
+        # that a persisted RUNNING marker no longer has a live dispatcher.
+        if self._lock_handle is not None and any(
+            job.get("execution_state") == "running" or job.get("last_status") == "running"
+            for job in jobs
+        ):
+            jobs = recover_interrupted_occurrences()
 
         seen_indices = set()
+        due = []
         for idx, job in enumerate(jobs):
+            if self._stop.is_set():
+                return
             if not isinstance(job, dict):
                 continue
             seen_indices.add(idx)
@@ -456,22 +475,28 @@ class CronManager:
                 continue
 
             if self._is_due(spec, st, now):
-                launched = self._fire(
-                    job.get("task", ""), job.get("schedule", ""), st, now,
-                    conversation_id=job.get("conversation_id"),
-                    job_index=idx, signature=sig, task_id=job.get("id"),
-                    title=job.get("title"), model=job.get("model"),
-                    original_request_id=job.get("original_request_id"))
-                # A one-shot job runs exactly once. Flag it in-memory as soon
-                # as it launches; persistent disable/revocation happens in the
-                # worker's terminal path so it cannot invalidate the authority
-                # that the already-launched occurrence still needs.
-                if launched and spec["kind"] == "once":
-                    st["once_fired"] = True
+                due.append((st.get("next_run") or now, idx, spec["kind"]))
 
         # Drop state for slots that no longer exist (jobs were removed).
         for stale in [i for i in self._state if i not in seen_indices]:
             del self._state[stale]
+
+        # A frequent job can run longer than its own interval. Give older
+        # deadlines priority and re-read the queue when the worker finishes.
+        for _, idx, kind in sorted(due):
+            if self._stop.is_set():
+                return
+            job, st = jobs[idx], self._state[idx]
+            if self._fire(
+                job["task"], job["schedule"], st, now,
+                conversation_id=job.get("conversation_id"),
+                signature=st["sig"], task_id=job.get("id"),
+                title=job.get("title"), model=job.get("model"),
+                original_request_id=job.get("original_request_id"),
+            ):
+                if kind == "once":
+                    st["once_fired"] = True
+                break
 
     @staticmethod
     def _init_state(sig: tuple, job: dict, now: datetime) -> dict:
@@ -554,7 +579,7 @@ class CronManager:
         return False
 
     def _fire(self, task: str, schedule: str, st: dict, now: datetime,
-              conversation_id: str | None = None, job_index: int | None = None,
+              conversation_id: str | None = None,
               signature: tuple | None = None, task_id: str | None = None,
               title: str | None = None, model: dict | None = None,
               original_request_id: str | None = None) -> bool:
@@ -575,23 +600,13 @@ class CronManager:
             )
 
             preflight = preflight_scheduled_task(str(task_id or ""))
-        except Exception:
-            preflight = {
-                "ok": False,
-                "authorization_status": "authorization_required",
-                "message": "authorization preflight unavailable",
-            }
+        except Exception as exc:
+            print(f"[CRON] preflight unavailable: {type(exc).__name__}")
+            return False
         if not preflight.get("ok"):
-            blocked_status = str(
-                preflight.get("authorization_status") or "authorization_required"
-            )
-            self._update_job_status(
-                job_index, signature, task_id,
-                last_status="blocked_authorization",
-                last_error=blocked_status,
-                authorization_status=blocked_status,
-            )
-            print(f"[CRON] authorization blocked before dispatch: {blocked_status}")
+            # A disabled, edited or removed task was never dispatched. Preserve
+            # its last real outcome and let the next tick read the latest row.
+            print(f"[CRON] skipped before dispatch: {preflight.get('code', 'unavailable')}")
             return False
         current_job = preflight.get("job")
         run_window = None
@@ -617,7 +632,6 @@ class CronManager:
         # NOT mark it done here: a daily "at HH:MM" run blocked at its fire time
         # would otherwise be silently lost for the rest of the day.
         if self._busy.is_set():
-            print(f"[CRON] busy — deferring '{task[:60]}' to the next tick")
             return False
         spec = parse_schedule(schedule)
         one_shot = bool(spec and spec["kind"] == "once")
@@ -656,10 +670,6 @@ class CronManager:
             except Exception:
                 conversation_lease_claimed = False
             if not conversation_lease_claimed:
-                print(
-                    f"[CRON] conversation busy — deferring '{task[:60]}' "
-                    "to the next tick"
-                )
                 return False
         def _release_lease() -> None:
             if conversation_lease_claimed:
@@ -698,8 +708,8 @@ class CronManager:
                 except Exception as e:
                     status = "failed"
                     job_status = "error"
-                    last_error = str(e)[:240]
-                    print(f"[CRON] task failed: {e}")
+                    last_error = type(e).__name__
+                    print(f"[CRON] task failed: {last_error}")
                 finally:
                     _release_lease()
                 try:
@@ -737,7 +747,7 @@ class CronManager:
 
                         disable_scheduled_task(str(task_id), execution=execution_context)
                 except Exception as e:
-                    print(f"[CRON] could not disable completed one-shot: {e}")
+                    print(f"[CRON] could not disable completed one-shot: {type(e).__name__}")
                 self._notify_completion(
                     task_id=task_id,
                     title=title or task[:80],
@@ -746,6 +756,7 @@ class CronManager:
                 )
             finally:
                 self._busy.clear()
+                self.wake()
 
         self._busy.set()
         start_gate = threading.Event()
@@ -760,11 +771,6 @@ class CronManager:
 
             admitted = mark_scheduled_task_running(execution_context)
             if not admitted:
-                self._update_job_status(
-                    job_index, signature, task_id,
-                    last_status="blocked_authorization",
-                    last_error="authorization_stale",
-                )
                 return False
             next_run_at = self._next_run_after(
                 schedule, now, scheduled_for=scheduled_for if run_window else None,
@@ -774,18 +780,20 @@ class CronManager:
             timing = {} if one_shot else {"next_run_at": next_run_at, "next_run_schedule": schedule}
             # Ensure a worker exists before advancing the schedule. It cannot
             # dispatch until the occurrence and next due time are persisted.
-            threading.Thread(
+            worker = threading.Thread(
                 target=_worker, name="osia-cron-task", daemon=True,
-            ).start()
+            )
+            worker.start()
+            self._worker_thread = worker
             if not update_scheduled_occurrence_status(
                 execution_context,
                 last_run_at=now.astimezone().isoformat(timespec="seconds"),
                 last_status="running",
                 last_occurrence_id=execution_context["occurrence_id"],
+                last_occurrence_revision=execution_context["task_revision"],
                 **timing,
             ):
                 return False
-            print(f"[CRON] firing scheduled task ({schedule}): {task[:80]}")
             launched = True
             st.update(last_run=now, last_date=now.date(), anchor_date=now.date())
             st.pop("pending_due_date", None)
@@ -845,62 +853,4 @@ class CronManager:
                 conversation_id=conversation_id,
             )
         except Exception as e:
-            print(f"[CRON] notification callback failed: {e}")
-
-    def _disable_once_job(
-        self,
-        idx: int,
-        sig: tuple,
-        task_id: str | None = None,
-    ) -> None:
-        """Persist ``enabled: false`` for the one-shot job at ``idx`` so it does
-        not fire again after a restart. Matches on signature so a concurrent
-        reorder/edit in the GUI never disables the wrong row."""
-        try:
-            jobs = get_setting("cron_jobs", []) or []
-            if not isinstance(jobs, list) or not (0 <= idx < len(jobs)):
-                return
-            job = jobs[idx]
-            if not isinstance(job, dict):
-                return
-            if task_id:
-                matched = str(job.get("id") or "") == str(task_id)
-            else:
-                matched = _job_signature(job) == sig
-            if not matched:
-                return
-            job["enabled"] = False
-            job["next_run_at"] = None
-            job["next_run_schedule"] = job.get("schedule")
-            set_setting("cron_jobs", jobs)
-            print(f"[CRON] one-shot complete — disabled: "
-                  f"{str(job.get('task', ''))[:60]}")
-        except Exception as e:
-            print(f"[CRON] could not disable one-shot job: {e}")
-
-    def _update_job_status(self, idx: int | None, sig: tuple | None,
-                           task_id: str | None, **fields) -> None:
-        """Best-effort metadata update for Settings/Mobile status displays."""
-
-        try:
-            with settings_transaction():
-                jobs = get_setting("cron_jobs", []) or []
-                if not isinstance(jobs, list):
-                    return
-                target = None
-                if task_id:
-                    for i, job in enumerate(jobs):
-                        if isinstance(job, dict) and job.get("id") == task_id:
-                            target = i
-                            break
-                elif idx is not None and 0 <= idx < len(jobs) and isinstance(jobs[idx], dict):
-                    target = idx
-                if target is None or (sig is not None and _job_signature(jobs[target]) != sig):
-                    return
-                jobs[target].update({k: v for k, v in fields.items() if v is not None})
-                jobs[target]["updated_at"] = datetime.now().astimezone().isoformat(
-                    timespec="seconds"
-                )
-                set_setting("cron_jobs", jobs)
-        except Exception as e:
-            print(f"[CRON] could not update job status: {e}")
+            print(f"[CRON] notification callback failed: {type(e).__name__}")

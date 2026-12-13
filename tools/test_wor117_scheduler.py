@@ -121,8 +121,6 @@ class Wor117SchedulerTests(unittest.TestCase):
         self.lock = threading.RLock()
         self.old_scheduled_get = scheduled_tasks.config.get_setting
         self.old_scheduled_set = scheduled_tasks.config.set_setting
-        self.old_cron_get = cron.get_setting
-        self.old_cron_set = cron.set_setting
         self.old_conversation_dir = conversations.CONVERSATIONS_DIR
         self.temp_conversations = tempfile.TemporaryDirectory()
         conversations.CONVERSATIONS_DIR = Path(self.temp_conversations.name)
@@ -139,15 +137,11 @@ class Wor117SchedulerTests(unittest.TestCase):
         self.fake_set = fake_set
         scheduled_tasks.config.get_setting = fake_get
         scheduled_tasks.config.set_setting = fake_set
-        cron.get_setting = fake_get
-        cron.set_setting = fake_set
         scheduled_tasks.set_change_callback(None)
 
     def tearDown(self):
         scheduled_tasks.config.get_setting = self.old_scheduled_get
         scheduled_tasks.config.set_setting = self.old_scheduled_set
-        cron.get_setting = self.old_cron_get
-        cron.set_setting = self.old_cron_set
         scheduled_tasks.set_change_callback(None)
         conversations.CONVERSATIONS_DIR = self.old_conversation_dir
         self.temp_conversations.cleanup()
@@ -167,29 +161,10 @@ class Wor117SchedulerTests(unittest.TestCase):
         osia.client, completions = _client(*contents)
         return osia, completions
 
-    def test_immediate_sequences_do_not_authorize_or_leak_scheduler_failure(self):
+    def test_comparison_and_explicit_timer_share_the_same_model_turn(self):
         immediate = (
-            "OSIA-WOR117-A inspect marker one, then marker two, then compare."
+            "OSIA-WOR117-A inspect the marker and repeat this at 17:00 each day."
         )
-        french = "OSIA-WOR117-A inspecte un, puis deux, puis compare."
-        after_that = "Inspect marker one, after that inspect marker two."
-        schedule_noun = "Review the project schedule, then compare two markers."
-        temporal_noun = "Compare the words today and tomorrow, then summarize."
-        for text in (
-            immediate,
-            french,
-            after_that,
-            schedule_noun,
-            temporal_noun,
-        ):
-            self.assertFalse(scheduled_tasks.looks_like_schedule_request(text))
-            self.assertFalse(
-                scheduled_tasks.allows_scheduled_task_tool(
-                    text,
-                    "create_scheduled_task",
-                )
-            )
-
         action_name = "wor117_synthetic_action"
         old_tool = agent.TOOL_MAP.get(action_name)
         was_known = action_name in agent.KNOWN_TOOL_NAMES
@@ -198,11 +173,10 @@ class Wor117SchedulerTests(unittest.TestCase):
         try:
             first_round = (
                 f'<tool_call>{{"tool":"{action_name}"}}</tool_call>'
-                + _schedule_call("OSIA-WOR117-A-ignored")
+                + _schedule_call("OSIA-WOR117-A-daily")
             )
             osia, completions = self._agent_with([
                 first_round,
-                scheduled_tasks.not_scheduled_response("en"),
                 "Valid comparison OSIA-WOR117-IMMEDIATE-PASS.",
             ])
             streamed = []
@@ -218,8 +192,9 @@ class Wor117SchedulerTests(unittest.TestCase):
         self.assertEqual(reply, "Valid comparison OSIA-WOR117-IMMEDIATE-PASS.")
         self.assertEqual(streamed, ["Valid comparison OSIA-WOR117-IMMEDIATE-PASS."])
         self.assertNotIn("could not schedule", " ".join(streamed).casefold())
-        self.assertEqual(self.store["cron_jobs"], [])
-        self.assertEqual(completions.calls, 3)
+        job, = self.store["cron_jobs"]
+        self.assertEqual(job["title"], "OSIA-WOR117-A-daily")
+        self.assertEqual(completions.calls, 2)
         assistants = [
             item for item in osia.exported_history()
             if item.get("role") == "assistant"
@@ -228,6 +203,24 @@ class Wor117SchedulerTests(unittest.TestCase):
             [item.get("content") for item in assistants],
             ["Valid comparison OSIA-WOR117-IMMEDIATE-PASS."],
         )
+
+    def test_calendar_vocabulary_does_not_force_a_second_model_request(self):
+        for text in (
+            "Explain the phrase 'remind me every day'.",
+            "Traduis « rappelle-moi dans 10 minutes » en anglais.",
+            "Review the project schedule, then compare two markers.",
+        ):
+            with self.subTest(text=text):
+                osia, completions = self._agent_with(["A phrase.", "Unwanted retry."])
+                self.assertEqual(osia.run(text, history=[]), "A phrase.")
+                self.assertEqual(completions.calls, 1)
+                self.assertEqual(self.store["cron_jobs"], [])
+
+    def test_unrelated_file_results_do_not_imply_scheduling(self):
+        for answer in ("I created the report.", "J’ai mis à jour le fichier."):
+            self.assertFalse(scheduled_tasks.claims_scheduled_task_saved(answer))
+        for answer in ("I created a reminder.", "J’ai programmé un rappel."):
+            self.assertTrue(scheduled_tasks.claims_scheduled_task_saved(answer))
 
     def test_genuine_schedule_failure_stays_visible_in_its_own_turn(self):
         request = "Schedule this every Monday at 9."
@@ -242,15 +235,10 @@ class Wor117SchedulerTests(unittest.TestCase):
             scheduled_tasks.not_scheduled_response("en"),
         ])
         reply = osia.run(request, history=[])
-        self.assertTrue(
-            scheduled_tasks.allows_scheduled_task_tool(
-                request,
-                "create_scheduled_task",
-            )
-        )
-        self.assertTrue(scheduled_tasks.is_schedule_failure_response(reply))
+        self.assertEqual(reply, scheduled_tasks.not_scheduled_response("en"))
+        self.assertEqual(self.store["cron_jobs"], [])
 
-    def test_scheduled_payloads_cannot_create_tasks_in_english_or_french(self):
+    def test_occurrence_context_does_not_itself_recreate_a_timer(self):
         cases = (
             (
                 "en",
@@ -266,7 +254,7 @@ class Wor117SchedulerTests(unittest.TestCase):
         for index, (lang, payload, marker) in enumerate(cases):
             with self.subTest(lang=lang):
                 osia, completions = self._agent_with(
-                    [_schedule_call(f"OSIA-WOR117-child-{index}"), marker],
+                    [marker],
                     lang=lang,
                 )
                 context = _execution_context(
@@ -281,17 +269,19 @@ class Wor117SchedulerTests(unittest.TestCase):
                 wire = completions.messages_by_call[0]
                 wire_text = "\n".join(str(item.get("content", "")) for item in wire)
                 self.assertIn("OSIA SCHEDULED EXECUTION CONTEXT", wire_text)
+                self.assertIn("Do not recreate it", wire_text)
+                self.assertIn(context["occurrence_id"], wire_text)
                 exported = str(osia.exported_history())
                 self.assertNotIn("SCHEDULED EXECUTION CONTEXT", exported)
                 self.assertIsNone(agent._SCHEDULED_EXECUTION_CONTEXT.get())
 
     def test_later_genuine_and_two_similar_user_reminders_remain_allowed(self):
         scheduled_agent, _ = self._agent_with([
-            _schedule_call("OSIA-WOR117-blocked"),
+            _schedule_call("OSIA-WOR117-explicit"),
             "OSIA-WOR117-executed.",
         ])
         scheduled_agent.run_scheduled(
-            "Remind me to return OSIA-WOR117-executed.",
+            "Create a separate daily reminder for 17:00.",
             _execution_context(
                 "cron_wor117_existing",
                 "once:2026-07-15T00:00",
@@ -299,7 +289,8 @@ class Wor117SchedulerTests(unittest.TestCase):
             ),
             history=[],
         )
-        self.assertEqual(len(self.store["cron_jobs"]), 0)
+        self.assertEqual(len(self.store["cron_jobs"]), 1)
+        self.assertEqual(self.store["cron_jobs"][0]["title"], "OSIA-WOR117-explicit")
 
         scheduled_agent.client, _ = _client(
             _schedule_call("OSIA-WOR117-genuine"),
@@ -310,7 +301,7 @@ class Wor117SchedulerTests(unittest.TestCase):
             history=[],
         )
         self.assertEqual(later, "Scheduled.")
-        self.assertEqual(len(self.store["cron_jobs"]), 1)
+        self.assertEqual(len(self.store["cron_jobs"]), 2)
 
         for suffix in ("one", "two"):
             result = scheduled_tasks.create_scheduled_task(
@@ -319,7 +310,7 @@ class Wor117SchedulerTests(unittest.TestCase):
                 schedule={"type": "daily", "time": "18:00"},
             )
             self.assertTrue(result["ok"])
-        self.assertEqual(len(self.store["cron_jobs"]), 3)
+        self.assertEqual(len(self.store["cron_jobs"]), 4)
 
     def test_one_shot_executes_once_without_child_and_cleans_context(self):
         self.store["cron_jobs"] = [_job(
@@ -329,7 +320,6 @@ class Wor117SchedulerTests(unittest.TestCase):
             "2026-07-15T00:00:00",
         )]
         osia, _ = self._agent_with([
-            _schedule_call("OSIA-WOR117-oneshot-child"),
             "OSIA-WOR117-ONESHOT-PASS.",
         ])
         executions = []
@@ -367,7 +357,6 @@ class Wor117SchedulerTests(unittest.TestCase):
             "2026-07-15T01:00:00",
         )]
         osia, _ = self._agent_with([
-            _schedule_call("OSIA-WOR117-recurring-child"),
             "OSIA-WOR117-RECURRING-PASS.",
         ])
         executions = []
