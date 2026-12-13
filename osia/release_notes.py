@@ -63,6 +63,23 @@ class ReleaseEntry:
 
 _RELEASES = (
     ReleaseEntry(
+        version="0.9.344", released_on="2026-12-13", public=True,
+        changes_en=(
+            "See the next start time and last result for each scheduled task. Stop a running task without interrupting another one. Interrupted one-time tasks are no longer started again automatically.",
+            "When you edit a task on your phone, the draft stays visible until this PC confirms the change. Paired devices receive only the settings they need.",
+            "Chat keeps tools available on models with smaller context windows. Gmail actions now require a matching receipt before OSIA reports success.",
+            "Settings open faster on profiles with long task histories. OSIA protects saved settings against interrupted writes.",
+            "Explore the illustrated setup guide and updated translations in all six desktop languages.",
+        ),
+        changes_fr=(
+            "Consultez le prochain départ et le dernier résultat de chaque tâche planifiée. Arrêtez la tâche en cours de votre choix. Une tâche ponctuelle interrompue ne redémarre plus automatiquement.",
+            "Sur le téléphone, vos modifications restent visibles jusqu’à leur confirmation par le PC. Les appareils associés reçoivent uniquement les réglages nécessaires.",
+            "Les outils restent disponibles pour les modèles qui acceptent moins de contexte. OSIA vérifie le reçu de Gmail avant de confirmer une action.",
+            "La lecture des réglages est plus rapide quand l’historique des tâches est long. OSIA protège les paramètres enregistrés en cas d’interruption de l’écriture.",
+            "Découvrez le guide de configuration illustré et les traductions complétées dans les six langues de l’application de bureau.",
+        ),
+    ),
+    ReleaseEntry(
         version="0.9.283", released_on="2026-12-05", public=True,
         changes_en=("Set a daily start window for each scheduled task on Desktop or paired Mobile. Tasks due outside the window wait for it to open, using the PC’s local time.",),
         changes_fr=("Définissez une plage horaire pour chaque tâche planifiée depuis le bureau ou le mobile associé. Une tâche due en dehors de la plage attend sa prochaine ouverture, selon l’heure locale du PC.",),
