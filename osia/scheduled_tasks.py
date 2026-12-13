@@ -1433,14 +1433,21 @@ def replace_scheduled_tasks_from_settings(
             retained_ids: set[str] = set()
             for incoming in jobs:
                 if not isinstance(incoming, dict):
-                    continue
+                    raise ScheduledTaskError(ERROR_VALIDATION, "Invalid scheduled task row.")
                 try:
                     parse_run_window(incoming.get("run_window"))
                 except ValueError as exc:
                     raise ScheduledTaskError(ERROR_VALIDATION, str(exc)) from exc
                 incoming_id = str(incoming.get("id") or "").strip()
+                if incoming_id and incoming_id in retained_ids:
+                    raise ScheduledTaskError(ERROR_VALIDATION, "Duplicate scheduled task ID.")
                 previous = existing_by_id.get(incoming_id)
                 if previous is None:
+                    if incoming_id and expected_cron_jobs_revision is not None:
+                        return _result_error(
+                            ERROR_SETTINGS_CONFLICT, "Scheduled task no longer exists.",
+                            jobs=stored, cron_jobs_revision=current_revision,
+                        )
                     raw = {
                         key: copy.deepcopy(incoming.get(key))
                         for key in (

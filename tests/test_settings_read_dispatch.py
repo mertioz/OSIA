@@ -271,6 +271,8 @@ def test_stale_mobile_cron_write_returns_fresh_config_without_deleting_jobs(tmp_
             assert original["cron_jobs"] == []
             assert original["cron_jobs_revision"]
             assert original["cron_run_window_supported"] is True
+            assert original["cron_write_receipts"] is True
+            assert "cron_write_result" not in original
             created = scheduled_tasks.create_scheduled_task(
                 instruction="Return desktop status",
                 schedule={"type": "interval", "every": 5, "unit": "minutes"},
@@ -343,3 +345,42 @@ def test_stale_mobile_cron_write_returns_fresh_config_without_deleting_jobs(tmp_
                 pass
             assert frame["config"]["cron_jobs_revision"] == saved["cron_jobs_revision"]
             assert frame["config"]["cron_jobs"][0]["run_window"] == window
+
+            def submit(write_id, revision, rows):
+                socket.send_json({
+                    "type": "set_setting", "key": "cron_jobs", "value": rows,
+                    "expected_cron_jobs_revision": revision, "cron_write_id": write_id,
+                })
+                for _ in range(20):
+                    frame = socket.receive_json()
+                    assert frame.get("status") != "error", frame
+                    cfg = frame.get("config", {})
+                    if "cron_write_result" in cfg:
+                        assert cfg["cron_write_result"]["id"] == write_id
+                        return cfg
+                pytest.fail("Missing correlated task write receipt")
+
+            revision = saved["cron_jobs_revision"]
+            fresh = submit("mobile-edit-1", revision, [
+                {"id": item["id"], "title": "New title"},
+            ])
+            assert fresh["cron_write_result"] == {"id": "mobile-edit-1", "ok": True, "code": None}
+            assert fresh["cron_jobs"][0]["title"] == "New title"
+            assert fresh["cron_jobs_revision"] != revision
+            assert "cron_write_result" not in config.load_settings()
+            stale = submit("mobile-edit-2", revision, [])
+            assert stale["cron_write_result"] == {
+                "id": "mobile-edit-2", "ok": False, "code": scheduled_tasks.ERROR_SETTINGS_CONFLICT,
+            }
+            assert stale["cron_jobs_conflict"] and stale["cron_jobs"] == fresh["cron_jobs"]
+            assert submit("missing-revision", None, [])["cron_jobs_conflict"]
+            for index, bad in enumerate(([None], [{"id": item["id"]}] * 2)):
+                rejected = submit(f"bad-{index}", fresh["cron_jobs_revision"], bad)
+                assert rejected["cron_write_result"]["ok"] is False
+                assert rejected["cron_write_result"]["code"] == scheduled_tasks.ERROR_VALIDATION
+                assert rejected["cron_jobs"] == fresh["cron_jobs"]
+            socket.send_json({"type": "get_config"})
+            while (frame := socket.receive_json()).get("type") != "config":
+                pass
+            assert "cron_write_result" not in frame["config"]
+            assert frame["config"]["cron_jobs"] == fresh["cron_jobs"]

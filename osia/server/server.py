@@ -5496,6 +5496,8 @@ def _build_config_snapshot() -> dict:
     cfg = load_settings()
     cfg.pop("cron_jobs_conflict", None)
     cfg.pop("cron_cancel_result", None)
+    cfg.pop("cron_write_result", None)
+    cfg["cron_write_receipts"] = True
     cfg.pop("desktop_permission_decisions", None)
     try:
         from osia import scheduled_tasks
@@ -7534,6 +7536,7 @@ async def websocket_endpoint(ws: WebSocket):
     account_change_again = False
     canonical_config_again = False
     canonical_config_keys: set[str] = set()
+    config_delivery_lock = asyncio.Lock()
 
     async def _send_model_catalogue(
         *, refresh_local: bool = True, refresh_account: bool = True,
@@ -7697,8 +7700,10 @@ async def websocket_endpoint(ws: WebSocket):
                     canonical_config_again = False
                     changed = set(canonical_config_keys)
                     canonical_config_keys.clear()
-                    cfg = await asyncio.to_thread(_build_config_snapshot)
-                    await out.send_json({"type": "config", "config": cfg})
+                    async with config_delivery_lock:
+                        cfg = await asyncio.to_thread(_build_config_snapshot)
+                        if not canonical_config_again:
+                            await out.send_json({"type": "config", "config": cfg})
                     if changed.intersection({"selected_model", "selected_model_provider"}):
                         await _send_model_catalogue(
                             refresh_local=False, refresh_account=False
@@ -9720,28 +9725,45 @@ async def websocket_endpoint(ws: WebSocket):
                     elif setting_key == "cron_jobs":
                         from osia import scheduled_tasks
 
+                        # Serialize snapshots and replies on this connection.
+                        # A slow push from before an edit must never arrive
+                        # after the acknowledgement of that edit.
                         expected_revision = msg.get("expected_cron_jobs_revision")
-                        if "expected_cron_jobs_revision" in msg and not isinstance(expected_revision, str):
+                        write_id = msg.get("cron_write_id")
+                        if "cron_write_id" in msg and (
+                            not isinstance(write_id, str)
+                            or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", write_id)
+                        ):
                             await out.send_json({"type": "status", "status": "error"})
                             continue
-                        result = scheduled_tasks.replace_scheduled_tasks_from_settings(
-                            setting_value,
-                            source_default="mobile_settings",
-                            expected_cron_jobs_revision=expected_revision,
-                        )
-                        if not result.get("ok"):
-                            print(
-                                "[OSIA Server] set_setting cron_jobs rejected: "
-                                f"{result.get('code')}: {result.get('message')}"
-                            )
-                            if result.get("code") == scheduled_tasks.ERROR_SETTINGS_CONFLICT:
+                        async with config_delivery_lock:
+                            if (
+                                ("expected_cron_jobs_revision" in msg and not isinstance(expected_revision, str))
+                                or (write_id and not expected_revision)
+                            ):
+                                result = {"ok": False, "code": scheduled_tasks.ERROR_SETTINGS_CONFLICT}
+                            else:
+                                result = await asyncio.to_thread(
+                                    scheduled_tasks.replace_scheduled_tasks_from_settings,
+                                    setting_value,
+                                    source_default="mobile_settings",
+                                    expected_cron_jobs_revision=expected_revision,
+                                )
+                            ok = result.get("ok") is True
+                            conflict = result.get("code") == scheduled_tasks.ERROR_SETTINGS_CONFLICT
+                            if write_id or conflict:
                                 cfg = await asyncio.to_thread(_build_config_snapshot)
-                                cfg["cron_jobs_conflict"] = True
+                                if conflict:
+                                    cfg["cron_jobs_conflict"] = True
+                                if write_id:
+                                    # Never broadcast a writer's private receipt.
+                                    cfg["cron_write_result"] = {
+                                        "id": write_id, "ok": ok, "code": result.get("code"),
+                                    }
                                 await out.send_json({"type": "config", "config": cfg})
                             else:
-                                await out.send_json({"type": "status", "status": "error"})
-                            continue
-                        logged_detail = f"{len(result.get('jobs', []))} job(s)"
+                                await out.send_json({"type": "status", "status": "done" if ok else "error"})
+                        continue
                     else:
                         set_setting(setting_key, setting_value)
                     # WOR-44 Phase 5: for mcp_servers log the SANITIZED `clean`
@@ -9773,13 +9795,14 @@ async def websocket_endpoint(ws: WebSocket):
                     )
                 except OSError:
                     result = {"ok": False, "code": scheduled_tasks.ERROR_STORAGE}
-                cfg = await asyncio.to_thread(_build_config_snapshot)
-                cfg["cron_cancel_result"] = {
-                    "ok": result["ok"],
-                    "task_id": task_id, "occurrence_id": occurrence_id,
-                    "code": result.get("code"),
-                }
-                await out.send_json({"type": "config", "config": cfg})
+                async with config_delivery_lock:
+                    cfg = await asyncio.to_thread(_build_config_snapshot)
+                    cfg["cron_cancel_result"] = {
+                        "ok": result["ok"],
+                        "task_id": task_id, "occurrence_id": occurrence_id,
+                        "code": result.get("code"),
+                    }
+                    await out.send_json({"type": "config", "config": cfg})
                 continue
 
             if msg_type == "get_config":
@@ -9787,12 +9810,13 @@ async def websocket_endpoint(ws: WebSocket):
                     # Built by the shared _build_config_snapshot() so an
                     # unsolicited config PUSH (the MCP mirror, Fix 2) ships the
                     # EXACT same shape this request/response path does.
-                    cfg = await asyncio.to_thread(_build_config_snapshot)
-                    if msg.get("include_desktop_general") is True:
-                        from osia.utils.assets import autostart_enabled
+                    async with config_delivery_lock:
+                        cfg = await asyncio.to_thread(_build_config_snapshot)
+                        if msg.get("include_desktop_general") is True:
+                            from osia.utils.assets import autostart_enabled
 
-                        cfg["desktop_autostart_enabled"] = await asyncio.to_thread(autostart_enabled)
-                    await out.send_json({"type": "config", "config": cfg})
+                            cfg["desktop_autostart_enabled"] = await asyncio.to_thread(autostart_enabled)
+                        await out.send_json({"type": "config", "config": cfg})
                     await _send_pending_cron_notifications(out)
                     print(
                         f"[OSIA Server] get_config sent "
