@@ -4334,8 +4334,8 @@
             "fr": "Architecture MCP"
           },
           "subtitle": {
-            "en": "MCP connects external tool servers through catalog or custom configurations.",
-            "fr": "MCP connecte des serveurs d’outils externes via le catalogue ou des configurations personnalisées."
+            "en": "To add a server, choose + in Settings → MCP / Connectors, or ask OSIA in chat. Choose HTTPS for a URL or stdio for a local command. Enter any token in Settings, then choose Connect.",
+            "fr": "Pour ajouter un serveur, cliquez sur + dans Paramètres → MCP / Connecteurs ou demandez-le à OSIA dans le chat. Choisissez HTTPS pour une adresse ou stdio pour une commande locale. Saisissez le jeton éventuel dans les paramètres, puis cliquez sur Connecter."
           },
           "body_blocks": [
             {
