@@ -29,7 +29,41 @@ jobs:
           app="$HOME/Applications/OSIA portable test/OSIA.app"
           codesign --verify --strict "$app"
           "$app/Contents/MacOS/OSIA" --doctor
-          python3 packaging/portable/smoke.py "$app/Contents/MacOS/OSIA" --check-login
+          python3 - "$app/Contents/MacOS/OSIA" <<'PY'
+          import importlib.util, re, sys, time
+          from pathlib import Path
+          spec=importlib.util.spec_from_file_location('portable_check', 'packaging/portable/smoke.py')
+          module=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          original=module.wait_ready
+          def wait_ready(executable,child=None,log=None):
+              try:
+                  return original(executable,child,log)
+              except Exception:
+                  if log:
+                      for line in log.read_text('utf-8',errors='replace')[-10000:].splitlines():
+                          if not re.search('token|secret|bearer|password|api.key|credential',line,re.I):
+                              print(line[:280],flush=True)
+                  raise
+          module.wait_ready=wait_ready
+          module.smoke(Path(sys.argv[1]).resolve(strict=True),check_login=True)
+          PY
+      - name: Show native crash frames on failure
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, time
+          time.sleep(4)
+          for f in (Path.home()/'Library/Logs/DiagnosticReports').glob('*.ips'):
+              if not f.name.lower().startswith(('python','osia')): continue
+              info=json.loads(f.read_text().split('\n',1)[1])
+              print(f.name,info.get('exception'),info.get('termination'))
+              for t in info.get('threads',[]):
+                  if t.get('triggered'):
+                      for frame in t.get('frames',[])[:35]:
+                          print(info['usedImages'][frame['imageIndex']].get('name'),frame.get('symbol'),frame.get('symbolLocation'))
+          PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: OSIA-macos-arm64
