@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -78,7 +79,7 @@ def _notify_windows(title: str, body: str) -> bool:
     script = (
         "if (Get-Module -ListAvailable -Name BurntToast) { "
         "Import-Module BurntToast; "
-        "New-BurntToastNotification -Text @($args[0], $args[1]); exit 0 "
+        "New-BurntToastNotification -Text @($env:OSIA_NOTICE_TITLE, $env:OSIA_NOTICE_BODY); exit 0 "
         "} exit 1"
     )
     try:
@@ -91,9 +92,9 @@ def _notify_windows(title: str, body: str) -> bool:
                 "Bypass",
                 "-Command",
                 script,
-                title,
-                body,
             ],
+            # Keep task text out of PowerShell syntax and process arguments.
+            env={**os.environ, "OSIA_NOTICE_TITLE": title, "OSIA_NOTICE_BODY": body},
             check=False,
             capture_output=True,
             text=True,
@@ -116,6 +117,8 @@ def notify(title: object, body: object) -> bool:
     if sys.platform == "win32":
         return _notify_windows(safe_title, safe_body)
     return False
+
+
 def scheduled_notification_outcome(status: object) -> str:
     """Project the canonical Chat terminal status without assuming success."""
     value = str(status or "").strip().lower()
@@ -132,12 +135,12 @@ def scheduled_notification_outcome(status: object) -> str:
 
 
 def scheduled_notification_text(status: object) -> str:
-    return {
-        "success_verified": "Tâche planifiée terminée",
-        "completed_unverified": "Résultat de la tâche planifiée non confirmé",
-        "user_cancelled": "Tâche planifiée annulée",
-        "hard_safety_block": "Tâche planifiée bloquée",
-        "blocked_verified": "Tâche planifiée bloquée",
-        "failed": "Tâche planifiée échouée",
-        "outcome_unknown": "Résultat de la tâche planifiée non confirmé",
-    }[scheduled_notification_outcome(status)]
+    """Use the PC interface locale for system notifications, never for Chat."""
+    from osia import i18n
+
+    outcome = scheduled_notification_outcome(status)
+    if outcome == "hard_safety_block":
+        outcome = "blocked_verified"
+    elif outcome == "completed_unverified":
+        outcome = "outcome_unknown"
+    return i18n.t(f"cron.notice.{outcome}")

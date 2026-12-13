@@ -295,12 +295,20 @@ def test_actual_voice_callbacks_wait_for_playback_and_fence_old_session():
 
 
 @pytest.mark.parametrize("failure", [False, True])
-def test_actual_cron_finalizer_cannot_clobber_parallel_chat(failure):
+def test_actual_cron_finalizer_cannot_clobber_parallel_chat(failure, monkeypatch):
     import uuid
+    from osia import scheduled_tasks
 
     ns, _, _ = _runtime()
     phases = []
-    agent = SimpleNamespace(reset=lambda: None)
+    selections = []
+    monkeypatch.setattr(scheduled_tasks.config, "load_settings", lambda: {
+        "selected_model": "fixture-model", "selected_model_provider": "chatgpt_account",
+    })
+    agent = SimpleNamespace(
+        reset=lambda: None,
+        set_model=lambda model, provider: selections.append((model, provider)),
+    )
 
     def run(*_args, **_kwargs):
         phases.append(ns["island_lifecycle"].current_state())
@@ -310,19 +318,36 @@ def test_actual_cron_finalizer_cannot_clobber_parallel_chat(failure):
             raise RuntimeError("synthetic provider failure")
         return "Canonical cron answer"
 
-    ns.update(uuid=uuid, handler_lock=threading.Lock(), cron_agent=agent,
+    ns.update(uuid=uuid, handler_lock=threading.Lock(), cron_agent=agent, scheduled_tasks=scheduled_tasks,
               tts_stop=lambda: None, load_settings=lambda: {}, clean_response=lambda text: text,
               _run_turn_to_terminality=run,
               _terminality_result=lambda *_: {"terminal_state": "success_verified"},
               speak=lambda *_a, **_kw: phases.append(ns["island_lifecycle"].current_state()))
     _callbacks(ns, "run_cron_task")
     result = ns["run_cron_task"]("test cron lifecycle")
+    assert selections == [("fixture-model", "chatgpt_account")]
     assert result["status"] == ("failed" if failure else "success_verified")
     assert phases == (["thinking"] if failure else ["thinking", "speaking"])
     assert not ns["handler_lock"].locked()
     assert ns["island_lifecycle"].current_state() == "thinking"
     ns["_set_conversation_busy"]("chat", False, owner=_binding())
     assert ns["island_lifecycle"].current_state() == "idle"
+
+
+def test_scheduled_stop_during_an_interactive_turn_preserves_the_active_owner():
+    ns, _, _ = _runtime()
+    busy = threading.Lock()
+    busy.acquire()
+    stop = SimpleNamespace(occurrence_stop_requested=lambda run: run["occurrence_id"] == "exact")
+    ns.update(handler_lock=busy, scheduled_tasks=stop, voice_shutdown_requested=threading.Event())
+    _callbacks(ns, "run_cron_task")
+    try:
+        assert ns["run_cron_task"]("test", scheduled_execution={"occurrence_id": "exact"}) == {
+            "status": "user_cancelled",
+        }
+        assert busy.locked()
+    finally:
+        busy.release()
 
 
 def test_canonical_trace_projection_uses_current_turn_ownership():

@@ -49,7 +49,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QFileDialog, QComboBox,
     QButtonGroup, QTabBar, QGridLayout, QDialog, QTextEdit, QInputDialog, QLayout, QMenu,
     QToolTip, QMessageBox, QTextBrowser, QBoxLayout, QListView, QListWidgetItem,
-    QStyle, QStyleOptionButton, QStylePainter, QStyledItemDelegate, QCheckBox, QTimeEdit,
+    QStyle, QStyleOptionButton, QStylePainter, QStyledItemDelegate, QAbstractSpinBox, QTimeEdit,
 )
 from shiboken6 import isValid
 
@@ -5719,7 +5719,7 @@ class _SettingsPanel(QWidget):
         for category in self._hier_values:
             self._render_hier_category(category)
         if hasattr(self, "_cron_host"):
-            self._render_cron()
+            self._refresh_cron_models()
 
     def _on_settings_category_changed(self, row: int) -> None:
         if row < 0:
@@ -5737,6 +5737,7 @@ class _SettingsPanel(QWidget):
             return
         if key == "settings.cat.memory":
             self._refresh_memory_entries()
+        self._watch_cron_settings()
 
     def _schedule_settings_detail_extent(self) -> None:
         if (
@@ -5850,6 +5851,8 @@ class _SettingsPanel(QWidget):
         ):
             self._schedule_settings_detail_extent()
         if event.type() == QEvent.Type.Wheel:
+            if isinstance(watched, QTimeEdit):
+                return self._scroll_settings_from_wheel(event)
             if isinstance(watched, QComboBox):
                 # An explicitly opened popup remains a normal Qt item view.
                 if watched.view().isVisible():
@@ -7035,6 +7038,7 @@ class _SettingsPanel(QWidget):
         "hours": "cron.every_hours",
         "days": "cron.every_days",
         "daily": "cron.daily_at",
+        "days_at": "cron.every_days_at",
     }
 
     def _build_cron_section(self) -> QFrame:
@@ -7052,14 +7056,21 @@ class _SettingsPanel(QWidget):
         self._cron_sub.setWordWrap(True)
         l.addWidget(self._cron_title)
         l.addWidget(self._cron_sub)
-        self._cron_desc = QLabel(i18n.t("settings.cron_desc"))
-        self._cron_desc.setObjectName("sectionDesc")
-        self._cron_desc.setWordWrap(True)
-        l.addWidget(self._cron_desc)
+        self._cron_sub.setToolTip(i18n.t("settings.cron_desc"))
 
         # Source-of-truth job list + the layout its row widgets render into.
         self._cron_jobs: list[dict] = []
         self._cron_jobs_revision = ""
+        self._cron_watch = QFileSystemWatcher(self)
+        self._cron_refresh = QTimer(self)
+        self._cron_refresh.setSingleShot(True)
+        self._cron_refresh.setInterval(80)
+        self._cron_refresh.timeout.connect(self._refresh_cron_snapshot)
+        self._cron_watch.fileChanged.connect(lambda _: self._cron_refresh.start())
+        self._cron_watch.directoryChanged.connect(lambda _: self._cron_refresh.start())
+        self._cron_status_rows = []
+        self._cron_choices = []
+        self._cron_model_combos = []
         host_wrap = QWidget()
         self._cron_host = QVBoxLayout(host_wrap)
         self._cron_host.setContentsMargins(0, 0, 0, 0)
@@ -7072,11 +7083,116 @@ class _SettingsPanel(QWidget):
         self._cron_add_btn.clicked.connect(self._on_cron_add)
         l.addWidget(self._cron_add_btn, 0, Qt.AlignmentFlag.AlignLeft)
         self._cron_error = QLabel("")
-        self._cron_error.setObjectName("providerSub")
+        self._cron_error.setObjectName("cronError")
+        self._cron_error.setTextFormat(Qt.TextFormat.PlainText)
         self._cron_error.setWordWrap(True)
         self._cron_error.hide()
         l.addWidget(self._cron_error)
         return wrap
+
+    def _watch_cron_settings(self) -> None:
+        """Track the canonical file only while the scheduled editor is visible."""
+        if not hasattr(self, "_cron_watch"):
+            return
+        watch = self._cron_watch
+        paths = watch.files() + watch.directories()
+        if paths:
+            watch.removePaths(paths)
+        self._cron_refresh.stop()
+        if self._cron_host.parentWidget().isVisible():
+            self._cron_refresh.start()
+
+    def _refresh_cron_snapshot(self) -> None:
+        from osia import config, scheduled_tasks
+
+        if not self._cron_host.parentWidget().isVisible():
+            return
+        # settings.json is atomically replaced, so re-arm a dropped watch.
+        path = Path(config.SETTINGS_FILE)
+        watch = self._cron_watch
+        if path.is_file():
+            if watch.directories():
+                watch.removePaths(watch.directories())
+            if not watch.files():
+                watch.addPath(str(path))
+        elif path.parent.is_dir() and not watch.directories():
+            watch.addPath(str(path.parent))
+        jobs = config.get_setting("cron_jobs", [])
+        if not isinstance(jobs, list):
+            return
+        jobs = [job for job in jobs if isinstance(job, dict)]
+        revision = scheduled_tasks.cron_jobs_revision(jobs)
+        if revision != self._cron_jobs_revision:
+            # Do not destroy a draft while the user is typing. The existing
+            # compare-and-set on Save will settle any concurrent edit.
+            if scheduled_tasks.cron_jobs_revision(self._cron_jobs) != self._cron_jobs_revision:
+                return
+            self._cron_jobs, self._cron_jobs_revision = jobs, revision
+            self._render_cron()
+        else:
+            self._show_cron_statuses(jobs)
+
+    def _show_cron_statuses(self, jobs: list[dict]) -> None:
+        from osia.scheduled_tasks import task_run_summary
+
+        for job, (status, due, stop) in zip(jobs, self._cron_status_rows):
+            summary = task_run_summary(job)
+            active = summary.get("active_occurrence_id")
+            stopping = summary.get("cancel_requested") is True
+            outcome = summary.get("last_status")
+            if active:
+                outcome = "stopping" if stopping else "running"
+            elif outcome == "completed_unverified":
+                outcome = "outcome_unknown"
+            elif outcome == "hard_safety_block":
+                outcome = "blocked_verified"
+            text = i18n.t(f"cron.{outcome}") if outcome else ""
+            if text and summary.get("last_run_at"):
+                text += " · " + self._cron_display_time(summary["last_run_at"])
+            tone = {
+                "success_verified": "success", "failed": "error",
+                "blocked_verified": "error", "outcome_unknown": "warning",
+                "running": "active", "stopping": "active",
+            }.get(outcome, "")
+            if status.property("tone") != tone:
+                status.setProperty("tone", tone)
+                status.style().unpolish(status)
+                status.style().polish(status)
+            status.setText(text)
+            status.setVisible(bool(text))
+            upcoming = summary.get("next_start_at")
+            due.setText(
+                f"{i18n.t('cron.due')} · {self._cron_display_time(upcoming)}" if upcoming else ""
+            )
+            due.setVisible(bool(upcoming))
+            stop.setProperty("taskId", job.get("id"))
+            stop.setProperty("occurrenceId", active)
+            stop.setEnabled(not stopping)
+            stop.setVisible(bool(active))
+        self._schedule_settings_detail_extent()
+
+    @staticmethod
+    def _cron_display_time(value: str) -> str:
+        dt = datetime.fromisoformat(value)
+        lang = i18n.get_language()
+        fmt = {"en": "%m/%d/%Y", "de": "%d.%m.%Y", "zh": "%Y/%m/%d", "ja": "%Y/%m/%d"}
+        return dt.strftime(fmt.get(lang, "%d/%m/%Y")) + " " + timefmt.format_time(dt)
+
+    def _stop_cron_run(self, button: QPushButton) -> None:
+        from osia import scheduled_tasks
+
+        task_id = button.property("taskId")
+        occurrence = button.property("pressedOccurrence")
+        if not task_id or not occurrence or occurrence != button.property("occurrenceId"):
+            return
+        try:
+            result = scheduled_tasks.cancel_scheduled_occurrence(task_id, occurrence)
+        except OSError:
+            self._set_cron_error(i18n.t("cron.not_saved"))
+            return
+        if not result.get("ok"):
+            self._set_cron_error(i18n.t("cron.conflict"))
+        self._refresh_cron_snapshot()
 
     def _render_cron(self) -> None:
         # Snapshot conversation titles once per render so each row's pill can
@@ -7089,6 +7205,8 @@ class _SettingsPanel(QWidget):
         except Exception:
             self._cron_conv_titles = {}
         host = self._cron_host
+        self._cron_status_rows = []
+        self._cron_model_combos = []
         while host.count():
             item = host.takeAt(0)
             w = item.widget()
@@ -7097,6 +7215,7 @@ class _SettingsPanel(QWidget):
                 # after a conflicting snapshot has replaced their rows.
                 for control in w.findChildren(QWidget):
                     control.blockSignals(True)
+                w.hide()
                 w.deleteLater()
         if not self._cron_jobs:
             empty = QLabel(i18n.t("cron.empty"))
@@ -7104,54 +7223,70 @@ class _SettingsPanel(QWidget):
             empty.setWordWrap(True)
             host.addWidget(empty)
             return
+        self._cron_choices = self._cron_model_choices()
         for idx, job in enumerate(self._cron_jobs):
             host.addWidget(self._build_cron_row(idx, job))
+        self._show_cron_statuses(self._cron_jobs)
 
     def _build_cron_row(self, index: int, job: dict) -> QWidget:
         row = QFrame()
         row.setObjectName("providerCard")
         v = QVBoxLayout(row)
-        v.setContentsMargins(10, 8, 10, 8)
-        v.setSpacing(6)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(8)
 
-        # Row A — task description, conversation pill + picker, enable, remove.
+        # Keep the instruction readable even on the narrow Settings pane.
         top = QHBoxLayout()
         top.setSpacing(6)
+        name = str(job.get("title") or "").strip()
+        if name == str(job.get("task") or "")[:80] or (not job.get("task") and name == "Scheduled task"):
+            name = ""
+        title_input = QLineEdit(name)
+        title_input.setObjectName("cronTitle")
+        title_input.setCursorPosition(0)
+        title_input.setPlaceholderText(i18n.t("cron.title"))
+        title_input.setAccessibleName(i18n.t("cron.title"))
+        title_input.textChanged.connect(
+            lambda txt, i=index: self._on_cron_field(i, "title", txt, persist=False)
+        )
+        title_input.editingFinished.connect(self._persist_cron)
         task_input = QLineEdit(job.get("task", ""))
         task_input.setObjectName("keyInput")
+        task_input.setCursorPosition(0)
+        task_input.setAccessibleName(i18n.t("cron.task_placeholder"))
         task_input.setPlaceholderText(i18n.t("cron.task_placeholder"))
         task_input.textChanged.connect(
             lambda txt, i=index: self._on_cron_field(i, "task", txt, persist=False)
         )
         task_input.editingFinished.connect(self._persist_cron)
-        # Linked-conversation pill + chat-bubble button opening the picker.
-        pill = QLabel(self._cron_pill_text(job.get("conversation_id")))
-        pill.setObjectName("convPill")
-        pill.setWordWrap(True)
-        bubble = QPushButton("💬")
-        bubble.setObjectName("ghostBtn")
-        bubble.setFixedSize(28, 28)
+        target = self._cron_pill_text(job.get("conversation_id"))
+        bubble = QPushButton(target.replace("&", "&&") + "  ›")
+        bubble.setObjectName("cronLink")
+        bubble.setAccessibleName(f"{i18n.t('cron.conversation')} · {target}")
         bubble.setCursor(Qt.CursorShape.PointingHandCursor)
         bubble.setToolTip(i18n.t("cron.conversation"))
         bubble.clicked.connect(
             lambda _=False, i=index, b=bubble: self._on_cron_pick_conversation(i, b)
         )
         enable = OsiaSwitch()
+        enable.setAccessibleName(i18n.t("cron.enabled"))
+        enable.setToolTip(i18n.t("cron.enabled"))
         enable.setChecked(bool(job.get("enabled", False)))
         enable.stateChanged.connect(
             lambda _s, i=index, c=enable: self._on_cron_field(i, "enabled", c.isChecked())
         )
         rm = QPushButton("✕")
         rm.setObjectName("convDel")
+        rm.setAccessibleName(i18n.t("cron.remove"))
+        rm.setToolTip(i18n.t("cron.remove"))
         rm.setFixedSize(28, 28)
         rm.setCursor(Qt.CursorShape.PointingHandCursor)
         rm.clicked.connect(lambda _=False, i=index: self._on_cron_remove(i))
-        top.addWidget(task_input, 1)
-        top.addWidget(pill)
-        top.addWidget(bubble)
+        top.addWidget(title_input, 1)
         top.addWidget(enable)
         top.addWidget(rm)
         v.addLayout(top)
+        v.addWidget(task_input)
 
         # Row B — schedule type (Repeat / Once) + its inputs. "Repeat" keeps the
         # recurring mode + value editor; "Once" swaps in a date + time picker.
@@ -7161,7 +7296,8 @@ class _SettingsPanel(QWidget):
         bottom.setSpacing(6)
 
         type_combo = QComboBox()
-        type_combo.setObjectName("voiceCombo")
+        type_combo.setObjectName("cronSchedule")
+        type_combo.setAccessibleName(i18n.t("settings.cron"))
         self._guard_settings_wheel(type_combo)
         type_combo.addItem(i18n.t("cron.type_repeat"), "repeat")
         type_combo.addItem(i18n.t("cron.type_once"), "once")
@@ -7175,10 +7311,12 @@ class _SettingsPanel(QWidget):
             date_str, time_str = self._once_fields_from_iso(value)
             date_input = QLineEdit(date_str)
             date_input.setObjectName("keyInput")
+            date_input.setAccessibleName(i18n.t("cron.once_date_placeholder"))
             date_input.setFixedWidth(110)
             date_input.setPlaceholderText(i18n.t("cron.once_date_placeholder"))
             time_input = QLineEdit(time_str)
             time_input.setObjectName("keyInput")
+            time_input.setAccessibleName(i18n.t("cron.interval"))
             time_input.setFixedWidth(90)
             time_input.setPlaceholderText(
                 "2:30 PM" if timefmt.use_12h() else "14:30")
@@ -7193,20 +7331,19 @@ class _SettingsPanel(QWidget):
             bottom.addStretch()
         else:
             mode_combo = QComboBox()
-            mode_combo.setObjectName("voiceCombo")
+            mode_combo.setObjectName("cronSchedule")
+            mode_combo.setAccessibleName(i18n.t("cron.edit_schedule"))
             self._guard_settings_wheel(mode_combo)
             for m in self._CRON_MODES:
-                label = (
-                    i18n.t(self._CRON_MODE_KEYS[m])
-                    if m in self._CRON_MODE_KEYS
-                    else f"{i18n.t('cron.every_days')} @"
-                )
-                mode_combo.addItem(label, m)
+                mode_combo.addItem(i18n.t(self._CRON_MODE_KEYS[m]), m)
             for i in range(mode_combo.count()):
                 if mode_combo.itemData(i) == mode:
                     mode_combo.setCurrentIndex(i)
                     break
             value_input = QLineEdit(value)
+            value_input.setAccessibleName(i18n.t("cron.interval"))
+            if mode == "days_at":
+                value_input.setToolTip(i18n.t("cron.input_days_at"))
             value_input.setObjectName("keyInput")
             value_input.setFixedWidth(90)
             value_input.setPlaceholderText(
@@ -7228,7 +7365,8 @@ class _SettingsPanel(QWidget):
         window_row.setSpacing(6)
         window = job.get("run_window")
         window = window if isinstance(window, dict) else {}
-        limit_hours = QCheckBox(i18n.t("cron.run_window"))
+        limit_hours = OsiaSwitch()
+        limit_hours.setAccessibleName(i18n.t("cron.run_window"))
         limit_hours.setChecked(bool(window))
         limit_hours.setToolTip(i18n.t("cron.run_window_help"))
         start_time = QTime.fromString(str(window.get("start") or ""), "HH:mm")
@@ -7236,8 +7374,18 @@ class _SettingsPanel(QWidget):
         start = QTimeEdit(start_time if start_time.isValid() else QTime(9, 0))
         end = QTimeEdit(end_time if end_time.isValid() else QTime(18, 0))
         separator = QLabel("–")
+        window_label = QLabel(i18n.t("cron.run_window"))
+        window_label.setObjectName("fieldLabel")
+        window_label.setWordWrap(True)
+        window_label.setToolTip(i18n.t("cron.run_window_help"))
+        window_row.addWidget(window_label, 1)
         window_row.addWidget(limit_hours)
         for field, label_key in ((start, "cron.run_window_start"), (end, "cron.run_window_end")):
+            field.setObjectName("cronTime")
+            field.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            field.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            field.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            field.installEventFilter(self)
             field.setDisplayFormat("h:mm AP" if timefmt.use_12h() else "HH:mm")
             field.setAccessibleName(i18n.t(label_key))
             field.setToolTip(i18n.t(label_key))
@@ -7245,7 +7393,6 @@ class _SettingsPanel(QWidget):
         for widget in (start, separator, end):
             widget.setVisible(limit_hours.isChecked())
             window_row.addWidget(widget)
-        window_row.addStretch()
         v.addLayout(window_row)
 
         def save_window() -> None:
@@ -7268,6 +7415,8 @@ class _SettingsPanel(QWidget):
         model_label.setObjectName("fieldLabel")
         model_label.setMinimumWidth(64)
         model_combo = QComboBox()
+        model_combo.setAccessibleName(i18n.t("settings.model"))
+        self._cron_model_combos.append(model_combo)
         model_combo.setObjectName("voiceCombo")
         self._guard_settings_wheel(model_combo)
         _cap_combo_width(model_combo)
@@ -7280,14 +7429,56 @@ class _SettingsPanel(QWidget):
         model_row.addWidget(model_combo, 1)
         v.addLayout(model_row)
 
-        action_buttons = QHBoxLayout()
-        disable = QPushButton(i18n.t("cron.disable"))
-        disable.setObjectName("ghostBtn")
-        disable.clicked.connect(lambda _=False, i=index: self._on_cron_disable(i))
-        action_buttons.addWidget(disable)
-        action_buttons.addStretch()
-        v.addLayout(action_buttons)
+        link_row = QHBoxLayout()
+        link_row.setSpacing(6)
+        link_label = QLabel(i18n.t("cron.conversation"))
+        link_label.setObjectName("fieldLabel")
+        label_width = max(link_label.sizeHint().width() + 10, model_label.sizeHint().width() + 10, 86)
+        model_label.setFixedWidth(label_width)
+        link_label.setFixedWidth(label_width)
+        link_row.addWidget(link_label)
+        link_row.addWidget(bubble, 1)
+        v.addLayout(link_row)
+
+        footer = QHBoxLayout()
+        details = QVBoxLayout()
+        details.setSpacing(3)
+        status = QLabel()
+        due = QLabel()
+        for label in (status, due):
+            label.setObjectName("providerSub")
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            details.addWidget(label)
+        status.setObjectName("cronStatus")
+        stop = QPushButton(i18n.t("cron.stop_short"))
+        stop.setAccessibleName(i18n.t("cron.stop"))
+        stop.setToolTip(i18n.t("cron.stop"))
+        stop.setObjectName("cronStop")
+        stop.pressed.connect(
+            lambda b=stop: b.setProperty("pressedOccurrence", b.property("occurrenceId"))
+        )
+        stop.clicked.connect(lambda _=False, b=stop: self._stop_cron_run(b))
+        self._cron_status_rows.append((status, due, stop))
+        footer.addLayout(details, 1)
+        footer.addWidget(stop)
+        v.insertLayout(2, footer)
         return row
+
+    def _refresh_cron_models(self) -> None:
+        """Refresh model choices without interrupting an in-progress edit."""
+        if not self._cron_model_combos:
+            return
+        choices = self._cron_model_choices()
+        if choices == self._cron_choices:
+            return
+        self._cron_choices = choices
+        for job, combo in zip(self._cron_jobs, self._cron_model_combos):
+            blocked = combo.blockSignals(True)
+            try:
+                self._populate_cron_model_combo(combo, job.get("model"))
+            finally:
+                combo.blockSignals(blocked)
 
     def _cron_model_choices(self) -> list[tuple[str, dict]]:
         try:
@@ -7300,30 +7491,17 @@ class _SettingsPanel(QWidget):
             keys = load_api_keys()
         except Exception:
             keys = {}
-        out: list[tuple[str, dict]] = []
-        seen: set[tuple[str, str]] = set()
-        for m in models:
-            if not isinstance(m, dict):
-                continue
-            model_id = str(m.get("id") or "").strip()
-            provider = str(m.get("provider") or "").strip()
-            if not model_id or not provider:
-                continue
-            if provider in LOCAL_PROVIDERS:
-                if not m.get("available", True):
-                    continue
-            elif not keys.get(provider):
-                continue
-            key = (provider, model_id)
-            if key in seen:
-                continue
-            seen.add(key)
-            model_label = str(m.get("label") or model_id).strip()
-            provider_label = PROVIDERS.get(provider, {}).get("name", provider)
-            out.append((
-                f"{provider_label} · {model_label}",
-                {"provider": provider, "id": model_id, "label": model_label},
-            ))
+        inventory = build_model_inventory(
+            list(models), configured_api_providers(keys), self._chatgpt_last_status,
+        )
+        out = [
+            (
+                f"{item['provider_display_name']} · {item['model_display_name']}",
+                {"provider": item["provider_id"], "id": item["model_id"],
+                 "label": item["model_display_name"]},
+            )
+            for item in inventory if item["available"]
+        ]
         out.sort(key=lambda item: item[0].casefold())
         return out
 
@@ -7338,7 +7516,7 @@ class _SettingsPanel(QWidget):
         if not model_id:
             return None
         provider = str(provider or "").strip()
-        for _display, meta in self._cron_model_choices():
+        for _display, meta in self._cron_choices:
             if meta.get("id") == model_id and (not provider or meta.get("provider") == provider):
                 return dict(meta)
         if not provider:
@@ -7354,10 +7532,12 @@ class _SettingsPanel(QWidget):
 
     def _cron_current_model_metadata(self) -> dict | None:
         try:
-            selected = (load_settings().get("selected_model") or "").strip()
+            settings = load_settings()
+            selected = (settings.get("selected_model") or "").strip()
+            provider = settings.get("selected_model_provider")
         except Exception:
-            selected = ""
-        return self._cron_model_metadata_from_id(selected)
+            return None
+        return self._cron_model_metadata_from_id(selected, provider=provider)
 
     def _populate_cron_model_combo(self, combo: QComboBox, model: object) -> None:
         combo.clear()
@@ -7368,8 +7548,7 @@ class _SettingsPanel(QWidget):
         if isinstance(model, dict):
             selected_id = str(model.get("id") or model.get("model") or "").strip()
             selected_provider = str(model.get("provider") or "").strip()
-        choices = self._cron_model_choices()
-        for label, meta in choices:
+        for label, meta in self._cron_choices:
             combo.addItem(label, meta)
             if (
                 selected_id
@@ -7397,7 +7576,7 @@ class _SettingsPanel(QWidget):
         if isinstance(meta, dict):
             self._cron_jobs[index]["model"] = dict(meta)
         else:
-            self._cron_jobs[index].pop("model", None)
+            self._cron_jobs[index]["model"] = None
         self._persist_cron()
 
     @staticmethod
@@ -7507,7 +7686,7 @@ class _SettingsPanel(QWidget):
         if mode == "daily":
             return f"at {value}"
         if mode == "days_at":
-            m = re.match(r"^\s*(\d+)\s*(?:@|at|a|Ã )?\s*(.+?)\s*$", value)
+            m = re.fullmatch(r"(\d+)\s*(?:@|at|a|à)?\s*(.+?)", value, re.IGNORECASE)
             if not m:
                 return "every days at"
             hm = cls._parse_time_display(m.group(2))
@@ -7520,7 +7699,13 @@ class _SettingsPanel(QWidget):
 
     def _on_cron_field(self, index: int, field: str, value, persist: bool = True) -> None:
         if 0 <= index < len(self._cron_jobs):
-            self._cron_jobs[index][field] = value
+            job = self._cron_jobs[index]
+            old_task = str(job.get("task") or "")
+            if field == "task" and (
+                job.get("title") == old_task[:80] or (not old_task and job.get("title") == "Scheduled task")
+            ):
+                job["title"] = ""
+            job[field] = value
             if persist:
                 self._persist_cron()
 
@@ -7528,6 +7713,13 @@ class _SettingsPanel(QWidget):
                                   value_input: QLineEdit, persist: bool = True) -> None:
         mode = mode_combo.currentData() or "minutes"
         value_input.setPlaceholderText(self._cron_value_placeholder(mode))
+        value_input.setToolTip(i18n.t("cron.input_days_at") if mode == "days_at" else "")
+        if persist:
+            from osia.cron import parse_schedule
+
+            if not parse_schedule(self._compose_cron_schedule(mode, value_input.text())):
+                # Changing units should always leave a readable, valid field.
+                value_input.setText(self._cron_value_placeholder(mode))
         if 0 <= index < len(self._cron_jobs):
             self._cron_jobs[index]["schedule"] = self._compose_cron_schedule(
                 mode, value_input.text()
@@ -7580,20 +7772,6 @@ class _SettingsPanel(QWidget):
             self._persist_cron()
             self._render_cron()
 
-    def _on_cron_disable(self, index: int) -> None:
-        if not (0 <= index < len(self._cron_jobs)):
-            return
-        from osia import scheduled_tasks
-
-        scheduled_tasks.disable_scheduled_task(
-            str(self._cron_jobs[index].get("id") or "")
-        )
-        result = scheduled_tasks.list_scheduled_tasks()
-        if result.get("ok"):
-            self._cron_jobs = result.get("tasks", [])
-            self._cron_jobs_revision = scheduled_tasks.cron_jobs_revision(self._cron_jobs)
-        self._render_cron()
-
     def _cron_pill_text(self, conv_id) -> str:
         """Short pill label for a cron row's linked conversation: the
         (truncated) title, or "None" when unset or the conversation is gone."""
@@ -7628,10 +7806,13 @@ class _SettingsPanel(QWidget):
 
     def _persist_cron(self) -> None:
         from osia import scheduled_tasks
-        from osia.cron import parse_run_window
+        from osia.cron import parse_run_window, parse_schedule
 
         clean = []
         for job in self._cron_jobs:
+            if not parse_schedule(job.get("schedule")):
+                self._set_cron_error(i18n.t("cron.invalid"))
+                return
             try:
                 parse_run_window(job.get("run_window"))
             except ValueError:
@@ -7643,6 +7824,7 @@ class _SettingsPanel(QWidget):
             entry = dict(job)
             entry.update({
                 "task": (job.get("task") or "").strip(),
+                "title": (job.get("title") or "").strip(),
                 "schedule": (job.get("schedule") or "").strip(),
                 "enabled": bool(job.get("enabled", False)),
                 "conversation_id": job.get("conversation_id") or None,
@@ -7657,19 +7839,15 @@ class _SettingsPanel(QWidget):
             self._cron_jobs = result.get("jobs", clean)
             self._cron_jobs_revision = result["cron_jobs_revision"]
             self._set_cron_error(None)
+            self._show_cron_statuses(self._cron_jobs)
         elif result.get("code") == scheduled_tasks.ERROR_SETTINGS_CONFLICT:
             self._cron_jobs = result["jobs"]
             self._cron_jobs_revision = result["cron_jobs_revision"]
             self._set_cron_error(i18n.t("cron.conflict"))
             self._render_cron()
         else:
-            self._set_cron_error(
-                result.get("message") or i18n.t("cron.model_invalid")
-            )
-            print(
-                "[CRON] settings write rejected: "
-                f"{result.get('code')}: {result.get('message')}"
-            )
+            self._set_cron_error(i18n.t("cron.not_saved"))
+            print(f"[CRON] settings write rejected: {result.get('code')}")
 
     # ── Heartbeat / system monitoring (Bloc 5) ──────────────────────────────
     # Master toggle + collapsible body: an interval field and one row per
@@ -10373,6 +10551,8 @@ class _SettingsPanel(QWidget):
         if hasattr(self, "_hier_values"):
             self._render_hier_category("heavy")
             self._render_hier_category("medium")
+        if hasattr(self, "_cron_host"):
+            self._refresh_cron_models()
         self._restore_chatgpt_retry_view(clear=True)
         self.chatgpt_status_changed.emit(dict(self._chatgpt_last_status))
 
@@ -11058,7 +11238,7 @@ class _SettingsPanel(QWidget):
         # "no tasks" placeholder re-translate too.
         self._cron_title.setText(i18n.t("settings.cron"))
         self._cron_sub.setText(i18n.t("settings.cron_sub"))
-        self._cron_desc.setText(i18n.t("settings.cron_desc"))
+        self._cron_sub.setToolTip(i18n.t("settings.cron_desc"))
         self._cron_add_btn.setText("＋ " + i18n.t("cron.add"))
         self._render_cron()
 
@@ -11282,7 +11462,7 @@ class _SettingsPanel(QWidget):
             self._render_hier_category("heavy")
             self._render_hier_category("medium")
         if hasattr(self, "_cron_host"):
-            self._render_cron()
+            self._refresh_cron_models()
 
     def _schedule_state_refresh_if_stale(self) -> None:
         if (
@@ -11304,6 +11484,7 @@ class _SettingsPanel(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._schedule_state_refresh_if_stale()
+        self._watch_cron_settings()
         # Lazy, asynchronous account discovery: constructing OSIA never starts
         # Codex, and opening Settings remains responsive when it is unavailable.
         # Queue the thread starts behind the show event.  The probes themselves
@@ -11324,6 +11505,7 @@ class _SettingsPanel(QWidget):
 
     def hideEvent(self, event):
         super().hideEvent(event)
+        self._watch_cron_settings()
         self._startup_timer.stop()
         self._mcp_timer.stop()
 
@@ -13859,15 +14041,42 @@ class MainPopup(QWidget):
                 font-weight: 600;
                 color: #e8e6f0;
             }
-            /* Conversation pill on a cron row + the picker popover rows */
-            QLabel#convPill {
-                background: rgba(196, 181, 245, 0.14);
-                border: none;
-                border-radius: 10px;
-                padding: 2px 9px;
-                color: #c4b5f5;
-                font-size: 10px;
+            /* Scheduled task controls use the settings palette. */
+            QLineEdit#cronTitle {
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 8px;
+                padding: 3px 4px;
+                font-size: 13px;
+                font-weight: 600;
             }
+            QLineEdit#cronTitle:focus, QLineEdit#cronTitle:hover {
+                background: rgba(196, 181, 245, 0.07);
+                border-color: rgba(196, 181, 245, 0.40);
+            }
+            QPushButton#cronLink, QPushButton#cronStop, QTimeEdit#cronTime {
+                background: rgba(196, 181, 245, 0.07);
+                border: 1px solid transparent;
+                border-radius: 9px;
+                padding: 5px 8px;
+                font-size: 12px;
+                color: #e8e6f0;
+            }
+            QPushButton#cronLink { text-align: left; color: #c4b5f5; }
+            QPushButton#cronStop { color: #e0a3a3; }
+            QPushButton#cronStop:disabled { color: #9d9aad; }
+            QPushButton#cronLink:hover, QPushButton#cronStop:hover,
+            QPushButton#cronLink:focus, QPushButton#cronStop:focus,
+            QTimeEdit#cronTime:focus {
+                background: rgba(196, 181, 245, 0.14);
+                border-color: rgba(196, 181, 245, 0.55);
+            }
+            QLabel#cronError { color: #e0a3a3; font-size: 12px; }
+            QLabel#cronStatus { font-size: 12px; color: #9d9aad; }
+            QLabel#cronStatus[tone="active"] { color: #c4b5f5; }
+            QLabel#cronStatus[tone="success"] { color: #6fcf97; }
+            QLabel#cronStatus[tone="warning"] { color: #e0a23c; }
+            QLabel#cronStatus[tone="error"] { color: #e0a3a3; }
             QScrollArea#convScroll {
                 background: transparent;
                 border: none;
@@ -14072,6 +14281,8 @@ class MainPopup(QWidget):
                 width: 0;
                 height: 0;
             }
+            QComboBox#cronSchedule { padding: 6px 7px; }
+            QComboBox#cronSchedule::drop-down { width: 2px; }
             QComboBox QAbstractItemView {
                 background: #13111a;
                 color: #e8e6f0;

@@ -1748,6 +1748,20 @@ class ScheduledOccurrenceCancelled(Exception):
     """The exact occurrence was stopped before dispatch or by its running agent."""
 
 
+def scheduled_model_selection(model: dict | None) -> tuple[str, str | None]:
+    """Keep the exact provider/model pair from the task or the PC selection."""
+    if isinstance(model, dict) and model.get("id"):
+        return str(model["id"]), model.get("provider") or None
+    settings = config.load_settings()
+    selected = str(settings.get("selected_model") or "").strip()
+    if not selected:
+        # A long-lived scheduler agent may still have the previous job pinned.
+        from osia.agent import MODEL
+
+        return MODEL, "ollama"
+    return selected, settings.get("selected_model_provider") or None
+
+
 def scheduled_turn_status(terminal: dict[str, Any] | None) -> str:
     """Keep terminal Chat delivery separate from an unverified task result."""
     if not isinstance(terminal, dict):
@@ -2108,6 +2122,50 @@ def record_scheduled_occurrence(
         pass
 
 
+def task_run_summary(job: dict[str, Any]) -> dict[str, str | bool]:
+    """Public execution state and PC wall times, independent of editor fields."""
+    from osia.cron import parse_run_window, parse_schedule
+    from osia.notifications import scheduled_notification_outcome
+
+    summary: dict[str, str | bool] = {}
+    active = job.get("active_occurrence_id")
+    running = (
+        job.get("execution_state") == RUNNING
+        and isinstance(active, str)
+        and bool(re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", active))
+    )
+    if running:
+        summary["active_occurrence_id"] = active
+        summary["cancel_requested"] = job.get("cancel_requested_occurrence_id") == active
+    elif job.get("last_status") and job["last_status"] != RUNNING:
+        summary["last_status"] = scheduled_notification_outcome(job["last_status"])
+
+    try:
+        last = _parse_dt(job.get("last_run_at"))
+        if last and (not running or job.get("last_occurrence_id") == active):
+            summary["last_run_at"] = last.isoformat(timespec="minutes")
+        spec = parse_schedule(job.get("schedule"))
+        if not job.get("enabled") or not spec or (running and spec["kind"] == "once"):
+            return summary
+        due = _parse_dt(job.get("next_run_at"))
+        if due is None:
+            return summary
+        # A window can move the planned start across midnight. Do not edit
+        # next_run_at, which anchors the actual occurrence and its cadence.
+        window = parse_run_window(job.get("run_window"))
+        if window:
+            start, end = window
+            wall = due.time()
+            if start < end and wall >= end:
+                due = datetime.combine(due.date() + timedelta(days=1), start)
+            elif wall < start and (start < end or wall >= end):
+                due = datetime.combine(due.date(), start)
+        summary["next_start_at"] = due.isoformat(timespec="minutes")
+    except (ValueError, OverflowError, OSError):
+        pass  # Bad legacy dates must not blank the rest of the paired list.
+    return summary
+
+
 def sanitized_mobile_jobs(jobs: Any = None) -> list[dict[str, Any]]:
     """Project user-editable settings for the authenticated paired client."""
 
@@ -2144,8 +2202,6 @@ def sanitized_mobile_jobs(jobs: Any = None) -> list[dict[str, Any]]:
                 for value in identity.values()
             ):
                 model = {**identity, "label": str(stored_model.get("label") or identity["id"])}
-        occurrence_id = job.get("active_occurrence_id")
-        running = job.get("execution_state") == RUNNING and bool(occurrence_id)
         sanitized.append({
             **public,
             "id": public["task_id"],
@@ -2158,9 +2214,7 @@ def sanitized_mobile_jobs(jobs: Any = None) -> list[dict[str, Any]]:
             "enabled": public["enabled"],
             "desired_enabled": bool(job.get("desired_enabled", public["enabled"])),
             "model": model,
-            **({"active_occurrence_id": occurrence_id,
-                "cancel_requested": job.get("cancel_requested_occurrence_id") == occurrence_id}
-               if running else {}),
+            **task_run_summary(job),
         })
     return sanitized
 

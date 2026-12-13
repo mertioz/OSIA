@@ -1530,7 +1530,7 @@ def _start_ctrl_alt_p_listener(callback):
 
     def activate():
         try:
-            print("âŒ¨ï¸  Ctrl+Alt+P pressed â€” triggering OSIA")
+            print("⌨️  Ctrl+Alt+P pressed — triggering OSIA")
             callback()
         except Exception as exc:
             print(
@@ -1654,7 +1654,7 @@ def text_mode():
     # first message is sent, so the stored list never fills with empties.
     active_conv = None
     print("=" * 60)
-    print("  OSIA â€” Local AI Voice Assistant (text mode)")
+    print("  OSIA — Local AI Voice Assistant (text mode)")
     print(f"  Language: {DEFAULT_LANG.upper()}")
     print("  Type 'exit' or 'quit' to stop, 'reset' to clear history")
     print("=" * 60)
@@ -1676,7 +1676,7 @@ def text_mode():
         if user_input.lower() == "reset":
             agent.reset()
             active_conv = None
-            print("[History cleared â€” next message starts a new conversation]")
+            print("[History cleared — next message starts a new conversation]")
             continue
 
         # First message of this conversation â€” create it now, never earlier.
@@ -1721,7 +1721,7 @@ def text_mode():
 
 
 def voice_mode():
-    """Single-shot voice mode: listen â†’ agent â†’ speak."""
+    """Single-shot voice mode: listen → agent → speak."""
     from osia import i18n
     from osia.config import load_settings
     from osia.turn_context import localized_text, resolve_turn_context
@@ -1733,7 +1733,7 @@ def voice_mode():
     # first spoken command arrives.
     active_conv = None
     print("=" * 60)
-    print("  OSIA â€” Voice Mode")
+    print("  OSIA — Voice Mode")
     print(f"  Language: {DEFAULT_LANG.upper()}")
     print("=" * 60)
 
@@ -1751,7 +1751,7 @@ def voice_mode():
 
         user_text = listen(duration=5)
         if not user_text:
-            print("âŒ Nothing heard.")
+            print("❌ Nothing heard.")
             stored = (
                 conversations.get_conversation(active_conv["id"])
                 if active_conv is not None else None
@@ -1781,7 +1781,7 @@ def voice_mode():
             )
             print(f"[New conversation: {active_conv['id']}]")
 
-        print("ðŸ¤” Thinking...")
+        print("🤔 Thinking...")
         turn_agent = OSIAAgent()
         settings = load_settings()
         selected_model = settings.get("selected_model")
@@ -3066,7 +3066,7 @@ def wake_mode(startup=None, maintenance=None):
             if voice_response:
                 print(
                     f"[TTS] main.wake_mode: agent.run() returned "
-                    f"({len(reply or '')} chars) â€” sentences were streamed during the run",
+                    f"({len(reply or '')} chars) — sentences were streamed during the run",
                     flush=True,
                 )
             if not _persist_agent_delta(
@@ -3398,8 +3398,7 @@ def wake_mode(startup=None, maintenance=None):
                 terminal_state = TerminalState.HARD_SAFETY_BLOCK.value
                 reason_code = hard_safety_reason
                 final_text = (
-                    "Cette action est bloquÃ©e par une barriÃ¨re de sÃ©curitÃ© "
-                    "absolue."
+                    "Cette action est bloquée par une barrière de sécurité absolue."
                     if context.language == "fr" else
                     "This action is blocked by an absolute safety barrier."
                 )
@@ -3795,7 +3794,7 @@ def wake_mode(startup=None, maintenance=None):
                 generation == 0 or wake_detector.is_generation_current(generation)
             ),
         ):
-            print("âš ï¸  Stale or unreserved wake event â€” ignored.")
+            print("⚠️  Stale or unreserved wake event — ignored.")
             return
 
         wake_audio = wake_detector.take_audio(generation) if generation else None
@@ -3862,7 +3861,7 @@ def wake_mode(startup=None, maintenance=None):
             provider = live_settings.get("liveapi_provider", "google") or "google"
             model = live_settings.get("liveapi_model")
             print(
-                f"[LIVE API] active â€” STT and TTS bypassed, using {provider} "
+                f"[LIVE API] active — STT and TTS bypassed, using {provider} "
                 "live endpoint"
             )
 
@@ -4428,7 +4427,7 @@ def wake_mode(startup=None, maintenance=None):
         )
         popup.refresh_conversations(active_conv["id"])
         popup.set_messages([])
-        print(f"ðŸ†• New conversation: {active_conv['id']}")
+        print(f"🆕 New conversation: {active_conv['id']}")
 
     def handle_voice_new_chat():
         # GUI-thread reset for the "nouveau chat" voice command (WOR-10).
@@ -4446,7 +4445,7 @@ def wake_mode(startup=None, maintenance=None):
         )
         popup.refresh_conversations(active_conv["id"])
         popup.reset_conversation()
-        print(f"ðŸ†• New conversation (voice): {active_conv['id']}")
+        print(f"🆕 New conversation (voice): {active_conv['id']}")
 
     def _activate_conversation(conv: dict) -> None:
         nonlocal active_conv
@@ -4478,7 +4477,7 @@ def wake_mode(startup=None, maintenance=None):
         if not conv:
             return
         _activate_conversation(conv)
-        print(f"ðŸ“‚ Loaded conversation: {conv_id}")
+        print(f"📂 Loaded conversation: {conv_id}")
 
     def handle_delete_conversation(conv_id: str):
         nonlocal active_conv
@@ -4517,7 +4516,7 @@ def wake_mode(startup=None, maintenance=None):
                 operation_id=updated.get("last_operation_id", ""),
                 action="rename",
             )
-        print(f"âœï¸  Renamed conversation {conv_id}: {'ok' if ok else 'rejected'}")
+        print(f"✏️  Renamed conversation {conv_id}: {'ok' if ok else 'rejected'}")
         popup.refresh_conversations(active_conv["id"] if active_conv else None)
 
     from concurrent.futures import ThreadPoolExecutor
@@ -4678,11 +4677,11 @@ def wake_mode(startup=None, maintenance=None):
         try:
             agent.set_model(model, provider=provider)
         except Exception as e:
-            print(f"âš ï¸  Could not switch model: {e}")
+            print(f"⚠️  Could not switch model: {e}")
             return
         set_model_selection(model, provider)
         popup.set_current_model(model, provider)
-        print(f"ðŸ”„ Model changed to: {model} (provider: {agent.provider})")
+        print(f"🔄 Model changed to: {model} (provider: {agent.provider})")
 
     def handle_keys_saved(_keys):
         discover_models_async(
@@ -5053,9 +5052,9 @@ def wake_mode(startup=None, maintenance=None):
     cron_agent = OSIAAgent()
     try:
         if initial_model:
-            cron_agent.set_model(initial_model)
+            cron_agent.set_model(initial_model, provider=initial_provider)
     except Exception as e:
-        print(f"[CRON] could not preset model {initial_model!r}: {e}")
+        print(f"[CRON] could not preset model: {type(e).__name__}")
 
     def run_cron_task(
         task_text: str,
@@ -5063,18 +5062,13 @@ def wake_mode(startup=None, maintenance=None):
         model: dict | None = None,
         scheduled_execution: dict | None = None,
     ) -> dict:
-        deadline = time.monotonic() + 120
-        acquired = handler_lock.acquire(blocking=False)
-        while not acquired and time.monotonic() < deadline:
+        # A long interactive turn must not silently consume a one-shot timer.
+        # The wait remains interruptible from either paired screen.
+        while not handler_lock.acquire(timeout=0.2):
             if scheduled_execution and scheduled_tasks.occurrence_stop_requested(scheduled_execution):
                 return {"status": "user_cancelled"}
-            acquired = handler_lock.acquire(timeout=0.2)
-        if not acquired:
-            print("[CRON] desktop busy, scheduled task skipped")
-            return {
-                "status": "failed",
-                "message": "OSIA was busy; scheduled task skipped",
-            }
+            if voice_shutdown_requested.is_set():
+                return {"status": "failed", "message": "desktop_stopping"}
         conversation_stale = False
         terminal_turn_id = str(
             (scheduled_execution or {}).get("occurrence_id")
@@ -5084,9 +5078,7 @@ def wake_mode(startup=None, maintenance=None):
             if scheduled_execution and scheduled_tasks.occurrence_stop_requested(scheduled_execution):
                 return {"status": "user_cancelled"}
             tts_stop()
-            model_meta = model if isinstance(model, dict) else {}
-            sel = (model_meta.get("id") or load_settings().get("selected_model") or "")
-            provider = model_meta.get("provider") or None
+            sel, provider = scheduled_tasks.scheduled_model_selection(model)
             if sel:
                 try:
                     cron_agent.set_model(sel, provider=provider)
@@ -5156,7 +5148,7 @@ def wake_mode(startup=None, maintenance=None):
             if display:
                 if conv is not None and conversation_id:
                     bridge.chat_message_for_conversation.emit(
-                        conversation_id, "assistant", f"â° {display}"
+                        conversation_id, "assistant", f"⏰ {display}"
                     )
                     bridge.conversations_changed.emit(
                         active_conv["id"] if active_conv else ""
@@ -5194,12 +5186,12 @@ def wake_mode(startup=None, maintenance=None):
         # over it; if still busy, log rather than drop it silently.
         if not handler_lock.acquire(timeout=20):
             print(
-                f"[HEARTBEAT] busy â€” alert not spoken "
+                f"[HEARTBEAT] busy — alert not spoken "
                 f"({len(message)} chars)"
             )
             return
         try:
-            bridge.chat_message.emit("assistant", f"ðŸ’“ {message}")
+            bridge.chat_message.emit("assistant", f"💓 {message}")
             speak(message)
         finally:
             handler_lock.release()
@@ -5332,7 +5324,7 @@ def wake_mode(startup=None, maintenance=None):
     trigger_label = "Press Ctrl+Alt+P to talk to OSIA"
 
     print("=" * 60)
-    print("  OSIA â€” Wake Mode (Dynamic Island)")
+    print("  OSIA — Wake Mode (Dynamic Island)")
     print(f"  Language: {DEFAULT_LANG.upper()}")
     print(f"  {trigger_label}")
     print("  Ctrl+Alt+O: show/hide the OSIA window")

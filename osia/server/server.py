@@ -7022,7 +7022,6 @@ def _server_run_cron_task(
 
     global _SERVER_CRON_AGENT
     from osia.agent import OSIAAgent, clean_response
-    from osia.config import load_settings
     from osia import scheduled_tasks
 
     if scheduled_execution and scheduled_tasks.occurrence_stop_requested(scheduled_execution):
@@ -7030,11 +7029,7 @@ def _server_run_cron_task(
     if _SERVER_CRON_AGENT is None:
         _SERVER_CRON_AGENT = OSIAAgent()
     agent = _SERVER_CRON_AGENT
-    model_meta = model if isinstance(model, dict) else {}
-    selected_model = (
-        model_meta.get("id") or load_settings().get("selected_model") or ""
-    )
-    provider = model_meta.get("provider") or None
+    selected_model, provider = scheduled_tasks.scheduled_model_selection(model)
     if selected_model:
         try:
             agent.set_model(selected_model, provider=provider)
