@@ -51,6 +51,9 @@ _STRATEGY_ATTEMPT_EVIDENCE_STATUSES = frozenset({
 _REPLAN_STRATEGY_ID = "provider_replan_required"
 _REPLAN_REASON_CODE = "remaining_work_requires_continuation"
 COMPLETION_REVIEW_STRATEGY = "provider_completion_review"
+_FACTUAL_COMPLETION_FEEDBACK = frozenset({
+    "no_successful_process_receipt", "only_stale_receipts",
+})
 # A provider invocation that raises a retryable technical error is a local
 # operation failure.  The canonical objective stays alive and may
 # retry/reconnect/continue; no consecutive-failure count ever terminalizes it.
@@ -580,6 +583,7 @@ class TurnTerminalityController:
                 return text
             if (self._state.get("cancellation") or {}).get("requested"):
                 return ""
+            prior_feedback = self._state.get("completion_feedback")
             self._state["proven_postconditions"] = {}
             self._state["remaining_work"] = ["original_objective_satisfied"]
             self._state["completion_text"] = ""
@@ -627,13 +631,23 @@ class TurnTerminalityController:
                     self._persist()
                     return ""
                 self._state["completion_errors"] = list(assessment.errors)
-                # Optional notes never prove facts or veto a new model request.
-                # A factual contradiction is returned to the same model as
-                # continuation feedback instead of becoming a terminal blocker.
-                if assessment.complete:
+                # The selected model can report a failed command or a stale
+                # observation. Requiring a zero exit to report a nonzero exit
+                # would send the same facts back forever. A new observation or
+                # explicit continuation remains actionable in the same turn.
+                invocation = (self._state.get("invocations") or [{}])[-1]
+                reviewed = (
+                    bool(assessment.errors)
+                    and assessment.errors[0] in _FACTUAL_COMPLETION_FEEDBACK
+                    and invocation.get("strategy_id") == COMPLETION_REVIEW_STRATEGY
+                    and invocation.get("status") == "provider_invocation_completed"
+                    and invocation.get("evidence_revision") == self.evidence_revision
+                    and prior_feedback == assessment.factual_report
+                )
+                if assessment.complete or reviewed:
                     self._state["remaining_work"] = []
                     self._state["completion_text"] = proposal.answer
-                    self._state["completion_feedback"] = ""
+                    self._state["completion_feedback"] = assessment.factual_report
                 else:
                     self._state["remaining_work"] = ["original_objective_satisfied"]
                     self._state["completion_text"] = ""
@@ -2820,6 +2834,7 @@ class TurnTerminalityController:
                 completion_errors = self._state.get("completion_errors") or []
                 if completion_errors and completion_errors[0] in {
                     "completion_review_requested", "selected_model_continues",
+                    *_FACTUAL_COMPLETION_FEEDBACK,
                 }:
                     return TerminalityDecision(
                         "continue", reason_code=completion_errors[0],

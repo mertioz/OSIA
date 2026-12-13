@@ -7037,7 +7037,7 @@ def _server_run_cron_task(
         try:
             agent.set_model(selected_model, provider=provider)
         except Exception as e:
-            print(f"[OSIA Server CRON] set_model({selected_model!r}) failed: {e}")
+            print(f"[OSIA Server CRON] model selection failed: {type(e).__name__}")
             return {"status": "failed", "message": "Could not select the scheduled task model."}
 
     conversation_stale = False
@@ -7113,10 +7113,10 @@ def _server_run_cron_task(
                 )
             display = clean_response(reply or "")
         terminal = agent.terminality_result(terminal_turn_id)
-        terminal_state = str((terminal or {}).get("terminal_state") or "")
+        terminal_state = scheduled_tasks.scheduled_turn_status(terminal)
         if conversation_stale:
             return {
-                "status": terminal_state or "blocked_verified",
+                "status": terminal_state,
                 "conversation_stale": True,
                 "message": "linked conversation not found; ran unlinked",
             }
@@ -7126,13 +7126,12 @@ def _server_run_cron_task(
             )
             if blocked and blocked != "user_cancelled":
                 return {"status": "failed", "message": blocked}
-        return {"status": terminal_state or "blocked_verified"}
+        return {"status": terminal_state}
     except scheduled_tasks.ScheduledOccurrenceCancelled:
         return {"status": "user_cancelled"}
     except Exception as e:
-        print(f"[OSIA Server CRON] task error: {e}")
-        traceback.print_exc()
-        return {"status": "failed", "message": str(e)}
+        print(f"[OSIA Server CRON] task error: {type(e).__name__}")
+        return {"status": "failed", "message": type(e).__name__}
     finally:
         agent._disable_hierarchy_for_turn = False
 

@@ -12521,6 +12521,11 @@ class OSIAAgent:
                 "reservation_id": str(reservation.get("reservation_id") or ""),
                 "execution_trace": self.execution_trace_snapshot(controller.turn_id),
             }
+            # Completing a Chat answer does not verify its external effects.
+            if snapshot.get("unknown_effects"):
+                result["effect_status"] = "outcome_unknown"
+            elif snapshot.get("completion_errors"):
+                result["effect_status"] = "completed_unverified"
             if reused:
                 result["reservation_reused"] = True
             self._turn_terminal_results[controller.turn_id] = result

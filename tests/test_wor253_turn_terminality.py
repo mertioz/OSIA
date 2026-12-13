@@ -76,42 +76,26 @@ def test_first_turn_binding_survives_a_brief_windows_reader(tmp_path, monkeypatc
 
 
 def _completion_fixture(agent, answer, directory=None):
-    """Return the current provider protocol, using a real read for external facts."""
-    controller = agent._terminality_controller
-    requirements = controller.snapshot()["outcome_contract"]["requirements"]
-    if directory is None:
-        assert not requirements, "external requirements need an observed fixture"
-        outcomes = [{"id": "answer", "result": "requested answer", "kind": "assistant_content", "receipt_ids": []}]
-    else:
+    """Use a real file observation and the current optional note format."""
+    if directory is not None:
         from osia.agent import _execute_tool_with_policy
 
         path = Path(directory) / "verified-effect.txt"
-        declarations = [
-            {"id": requirement["id"], "result": requirement["result"],
-             "kind": "artifact", "target": {"path": str(path)},
-             "expected": {"exists": True}}
-            for requirement in requirements
-        ] or [{"id": "verified-fixture", "result": "fixture created and observed",
-               "kind": "artifact", "target": {"path": str(path)}, "expected": {"exists": True}}]
-        assert all(item["kind"] in {"unbound", "artifact"} for item in requirements)
-        controller.declare_outcomes(declarations)
         path.write_text("verified fixture result", encoding="utf-8")
-        record = _execute_tool_with_policy("read_file", {"path": str(path)}, allow_retry=False, lang="en")
-        assert record.outcome is ExecutionOutcome.SUCCESS_VERIFIED
-        assert "verified fixture result" in str(record.result)
-        controller.record_execution_record("read_file", record, arguments={"path": str(path)})
-        receipt_id = controller.receipt_reference(record.result, record.tool_attempt_id)
-        assert receipt_id
-        outcomes = [
-            {**requirement, "receipt_ids": [receipt_id]}
-            for requirement in declarations
-        ]
-    return answer + '<osia_completion>' + json.dumps({"outcomes": outcomes}) + '</osia_completion>'
+        arguments = {"path": str(path)}
+        record = _execute_tool_with_policy("read_file", arguments, allow_retry=False, lang="en")
+        # Fail outside the provider exception handler if the fixture breaks.
+        if record.is_error or "verified fixture result" not in str(record.result):
+            pytest.fail("fixture read did not return the expected contents")
+        controller = agent._terminality_controller
+        controller.record_execution_record("read_file", record, arguments=arguments)
+        if not controller.receipt_reference(record.result, record.tool_attempt_id):
+            pytest.fail("the read did not produce an observable receipt")
+    return answer + '<osia_completion>{"outcomes":[]}</osia_completion>'
 
 
-def _fixture_summary(directory):
-    from osia.outcome_contract import normalize_fact_path
-    return "- Path " + normalize_fact_path(str(Path(directory) / "verified-effect.txt")) + " is present."
+def _continue_fixture(text):
+    return text + '<osia_completion>{"outcomes":[],"status":"continue"}</osia_completion>'
 
 
 def test_selected_model_completion_exposes_one_final_without_forced_synthesis():
@@ -150,7 +134,7 @@ def test_selected_model_completion_exposes_one_final_without_forced_synthesis():
         ] == ["premature narration"]
 
 
-def test_completed_pending_receipt_gets_automatic_final_synthesis_segment():
+def test_completed_receipt_returns_to_the_selected_model_for_its_final():
     with tempfile.TemporaryDirectory() as tmp, patch(
         "osia.turn_terminality.CONFIG_DIR", tmp,
     ):
@@ -160,11 +144,12 @@ def test_completed_pending_receipt_gets_automatic_final_synthesis_segment():
         def fake_run(self, text, **_kwargs):
             calls.append(text)
             if len(calls) == 1:
-                # The tool receipt exists before the synthesis invocation;
-                # only that invocation's declaration can complete the turn.
+                # The observation exists before the next provider invocation.
                 _completion_fixture(self, "receipt ready", tmp)
                 return WAITING_TOOL_RESULT
-            candidate = _completion_fixture(self, "synthesized final", tmp)
+            if len(calls) > 3:
+                pytest.fail("the completed receipt did not settle")
+            candidate = _completion_fixture(self, "synthesized final")
             self.messages.append({
                 "role": "assistant", "content": candidate,
             })
@@ -177,9 +162,10 @@ def test_completed_pending_receipt_gets_automatic_final_synthesis_segment():
             required_postconditions=("effect verified",),
             execution_required=True,
         )
-        assert final == _fixture_summary(tmp)
-        assert len(calls) == 2
+        assert final == "synthesized final"
         assert "same original objective" in calls[1]
+        assert "verified-effect.txt" in calls[1]
+        assert agent.terminality_result("pending-finished-before-evaluate")["terminal_state"] == "success_verified"
 
 
 def test_simple_informational_answer_completes_in_one_invocation_with_streaming():
@@ -313,9 +299,10 @@ def test_provider_invocation_is_not_persisted_as_a_strategy_attempt():
         assert restored.snapshot()["strategy_attempt_evidence"] == []
 
 
-def test_cross_process_interrupted_provider_enters_read_only_reconciliation():
+def test_interrupted_provider_leaves_the_next_decision_to_the_selected_model():
     with tempfile.TemporaryDirectory() as tmp:
         controller = _controller(tmp, turn="interrupted-provider")
+        controller.bind_outcome_contract()
         assert controller.begin_invocation(
             provider_route="p:m",
             strategy_id="provider_initial",
@@ -327,7 +314,8 @@ def test_cross_process_interrupted_provider_enters_read_only_reconciliation():
 
         restored = _controller(tmp, turn="interrupted-provider")
         decision = restored.evaluate(provider_route="p:m")
-        assert decision.next_strategy == "reconcile_unknown_read_only"
+        assert decision.action == "continue"
+        assert decision.next_strategy != "reconcile_unknown_read_only"
         assert restored.snapshot()["invocations"][-1]["status"] == (
             "interrupted_outcome_unknown"
         )
@@ -361,10 +349,8 @@ def test_unquoted_search_target_stops_at_sentence_boundary():
     assert goal.target_object == "requirements.txt"
 
 
-def test_unproven_pending_receipt_never_exposes_tool_wait_sentinel():
-    # WOR-303: a structural wait without a proven correlated attempt is a
-    # stalled cycle of the SAME canonical turn.  The runtime continues and the
-    # objective completes instead of terminalizing on a false wait.
+def test_pending_projection_waits_for_the_exact_durable_receipt():
+    # A missing callback cannot retire a pending tool or dispatch a sibling.
     with tempfile.TemporaryDirectory() as tmp, patch(
         "osia.turn_terminality.CONFIG_DIR", tmp,
     ):
@@ -378,9 +364,7 @@ def test_unproven_pending_receipt_never_exposes_tool_wait_sentinel():
                     "attempt-allow", status="pending", permission_state="pending",
                 )
                 return WAITING_TOOL_RESULT
-            candidate = _completion_fixture(self, "allowed final", tmp)
-            self.messages.append({"role": "assistant", "content": candidate})
-            return candidate
+            pytest.fail("a pending attempt allowed a concurrent provider segment")
 
         agent.run = types.MethodType(fake_run, agent)
         first = agent.run_terminal_turn(
@@ -389,10 +373,9 @@ def test_unproven_pending_receipt_never_exposes_tool_wait_sentinel():
             required_postconditions=("effect verified",),
             execution_required=True,
         )
-        assert first != WAITING_TOOL_RESULT
-        result = agent.terminality_result("allow-turn")
-        assert result["terminal_state"] == "success_verified"
-        assert len(calls) == 2
+        assert first == WAITING_TOOL_RESULT
+        assert not agent.terminality_result("allow-turn")
+        assert len(calls) == 1
 
 
 def test_non_tool_wait_types_do_not_probe_or_activate_pending_tools():
@@ -507,7 +490,9 @@ def test_structural_wait_keeps_its_typed_reason():
 
         def fake_run(self, text, **_kwargs):
             calls.append(text)
-            candidate = _completion_fixture(self, "verified", tmp)
+            if len(calls) > 2:
+                pytest.fail("the structural wait was not resolved")
+            candidate = _completion_fixture(self, "verified", tmp if len(calls) == 1 else None)
             self.messages.append({"role": "assistant", "content": candidate})
             return candidate
 
@@ -523,7 +508,7 @@ def test_structural_wait_keeps_its_typed_reason():
                 required_postconditions=("effect verified",),
                 execution_required=True,
             )
-        assert final == _fixture_summary(tmp)
+        assert final == "verified"
         result = agent.terminality_result("typed-structural-wait")
         assert result["terminal_state"] == "success_verified"
         assert result["reason_code"] != "WAIT_WITHOUT_PENDING_TOOL"
@@ -595,16 +580,18 @@ def test_negative_resumed_observation_cannot_prove_search_postcondition():
     assert strategy.frozen_reason == ""
 
 
-def test_unknown_effect_reconciles_before_blocking_mutation_replay():
+def test_unknown_effect_is_visible_without_requiring_reconciliation():
     with tempfile.TemporaryDirectory() as tmp:
         controller = _controller(tmp)
+        controller.bind_outcome_contract()
         controller.record_typed_evidence(
             outcome="outcome_unknown",
             evidence={"dispatch": "possible"},
             attempt_id="attempt-unknown",
         )
         decision = controller.evaluate(provider_route="p:m")
-        assert decision.next_strategy == "reconcile_unknown_read_only"
+        assert decision.action == "continue"
+        assert "attempt-unknown" in controller.continuation_context(decision)
         invocation = controller.begin_invocation(
             provider_route="p:m",
             strategy_id=decision.next_strategy,
@@ -612,22 +599,22 @@ def test_unknown_effect_reconciles_before_blocking_mutation_replay():
         )
         assert invocation
         controller.record_provider_invocation_completed(invocation)
-        # WOR-303: reconciliation guidance repeats while the possible effect
-        # remains unresolved; there is no "one reconciliation" quota.
         repeated = controller.evaluate(provider_route="p:m")
         assert repeated.action == "continue"
-        assert repeated.next_strategy == "reconcile_unknown_read_only"
+        assert repeated.next_strategy != "reconcile_unknown_read_only"
+        assert "attempt-unknown" in controller.snapshot()["unknown_effects"]
         assert not controller.reserve_final(
             "blocked_verified",
             reason_code="safe_reconciliation_frontier_exhausted",
             provider_route="p:m",
-            final_text="must not finalize without reconciliation evidence",
+            final_text="uncertainty alone cannot end the objective",
         )
 
 
-def test_unknown_effects_keep_offering_reconciliation_without_cap():
+def test_fresh_invocations_preserve_each_unknown_effect_without_a_forced_strategy():
     with tempfile.TemporaryDirectory() as tmp:
         controller = _controller(tmp)
+        controller.bind_outcome_contract()
         for attempt_id in ("attempt-a", "attempt-b"):
             controller.record_typed_evidence(
                 outcome="outcome_unknown",
@@ -649,11 +636,10 @@ def test_unknown_effects_keep_offering_reconciliation_without_cap():
             postcondition=second.postcondition,
         )
         controller.record_provider_invocation_completed(second_invocation)
-        # WOR-303: unresolved possible effects keep receiving factual
-        # read-only reconciliation guidance; no count exhausts the offer.
         third = controller.evaluate(provider_route="p:m")
         assert third.action == "continue"
-        assert third.next_strategy == "reconcile_unknown_read_only"
+        assert third.next_strategy != "reconcile_unknown_read_only"
+        assert set(controller.snapshot()["unknown_effects"]) == {"attempt-a", "attempt-b"}
 
 
 def test_verified_postcondition_retires_reconciled_unknown_effect():
@@ -769,10 +755,12 @@ def test_cancellation_planning_and_after_possible_effect_are_authoritative():
         assert effect.evaluate().terminal_state == "user_cancelled"
 
 
-def test_resolved_historical_receipt_does_not_make_later_cancel_ambiguous():
+@pytest.mark.parametrize("pending", [False, True])
+def test_cancel_distinguishes_historical_and_still_pending_receipts(pending):
     with tempfile.TemporaryDirectory() as tmp:
         controller = _controller(tmp, turn="cancel-after-resolved-receipt")
-        controller.set_attempt_state("attempt-done", status="pending")
+        if pending:
+            controller.set_attempt_state("attempt-done", status="pending")
         controller.record_typed_evidence(
             outcome="success_verified",
             evidence={"verified": True},
@@ -789,8 +777,10 @@ def test_resolved_historical_receipt_does_not_make_later_cancel_ambiguous():
         agent._terminality_controller = controller
         assert agent.request_turn_cancellation(controller.turn_id)
         snapshot = controller.snapshot()
-        assert snapshot["cancellation"]["effect_possible"] is False
-        assert snapshot["unknown_effects"] == {}
+        # A standalone success event cannot clear a pending durable projection.
+        assert snapshot["cancellation"]["effect_possible"] is pending
+        assert bool(snapshot["unknown_effects"]) is pending
+        assert snapshot["terminal_state"] == "user_cancelled"
         assert interrupted == ["conversation-cancel"]
 
 
@@ -916,7 +906,7 @@ def test_native_provider_completed_status_is_not_osia_goal_proof():
                 self.request_turn_cancellation(
                     "native-not-terminal", effect_possible=False,
                 )
-            return "native done"
+            return _continue_fixture("native done")
 
         agent.run = types.MethodType(fake_run, agent)
         agent.run_terminal_turn(
@@ -926,9 +916,7 @@ def test_native_provider_completed_status_is_not_osia_goal_proof():
             execution_required=True,
         )
         result = agent.terminality_result("native-not-terminal")
-        # WOR-303: provider completion/narration is never a goal proof.  Three
-        # consecutive prose-only segments keep the same canonical turn active;
-        # only the explicit user cancellation ends it.
+        # A native status cannot override the model's explicit continuation.
         assert result["terminal_state"] != "success_verified"
         assert result["terminal_state"] == "user_cancelled"
         assert result["reason_code"] != "provider_cannot_progress_no_usable_path"
@@ -979,7 +967,7 @@ def test_scheduled_action_narration_alone_cannot_be_success_verified():
                 self.request_turn_cancellation(
                     "scheduled-narration", effect_possible=False,
                 )
-            return "I will open it."
+            return _continue_fixture("I will open it.")
 
         agent.run = types.MethodType(fake_run, agent)
         agent.run_terminal_turn(
@@ -989,8 +977,7 @@ def test_scheduled_action_narration_alone_cannot_be_success_verified():
             execution_required=True,
         )
         result = agent.terminality_result("scheduled-narration")
-        # WOR-303: future-work narration continues the same canonical turn; it
-        # is neither a success proof nor a count-based blocker.
+        # The model elected to continue. Only the exact Stop ends this turn.
         assert result["terminal_state"] == "user_cancelled"
         assert len(calls) >= 3
 
@@ -1006,7 +993,8 @@ def test_multiple_internal_invocations_emit_one_mobile_persistence_and_tts_final
 
         def fake_run(self, text, **_kwargs):
             calls.append(text)
-            candidate = "premature" if len(calls) == 1 else _completion_fixture(self, "canonical final", tmp)
+            candidate = (_continue_fixture("draft") if len(calls) == 1
+                         else _completion_fixture(self, "canonical final", tmp))
             self.messages.append({"role": "assistant", "content": candidate})
             return candidate
 
@@ -1072,10 +1060,10 @@ def test_multiple_internal_invocations_emit_one_mobile_persistence_and_tts_final
             if frame.get("type") == "turn_status" and frame.get("terminal")
         ]
         assert len(calls) == 2
-        assert persisted == [_fixture_summary(tmp)]
+        assert persisted == ["canonical final"]
         assert len(responses) == 1
         assert len(terminals) == 1
-        assert tts[0].finished == [_fixture_summary(tmp)]
+        assert tts[0].finished == ["canonical final"]
         assert tts[0].marked == 1
 
     with tempfile.TemporaryDirectory() as tmp:

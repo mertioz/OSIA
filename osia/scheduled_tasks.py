@@ -1741,6 +1741,17 @@ class ScheduledOccurrenceCancelled(Exception):
     """The exact occurrence was stopped before dispatch or by its running agent."""
 
 
+def scheduled_turn_status(terminal: dict[str, Any] | None) -> str:
+    """Keep terminal Chat delivery separate from an unverified task result."""
+    if not isinstance(terminal, dict):
+        return "outcome_unknown"
+    state = str(terminal.get("terminal_state") or "")
+    effect = terminal.get("effect_status")
+    if state == "success_verified" and effect in {"outcome_unknown", "completed_unverified"}:
+        return effect
+    return state or "outcome_unknown"
+
+
 def cancel_scheduled_occurrence(task_id: str, occurrence_id: str) -> dict[str, Any]:
     """Request Stop for one running occurrence without disabling the next one."""
     if not isinstance(task_id, str) or not isinstance(occurrence_id, str) or not (

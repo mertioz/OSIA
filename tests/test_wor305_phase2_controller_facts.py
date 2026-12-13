@@ -1,5 +1,11 @@
 """ToolAttempt and ActionTruth stay factual; selected Chat owns completion."""
 
+import json
+
+import pytest
+
+from osia import scheduled_tasks
+from osia.agent import OSIAAgent
 from osia.tool_contracts import (
     ExecutionOutcome,
     ProcessOutput,
@@ -89,6 +95,81 @@ def test_nonzero_process_fact_returns_to_the_same_model_as_feedback(tmp_path):
     ]
     assert [fact["properties"]["exit_code"] for fact in process_facts] == [1, 0]
     assert not c.snapshot()["proven_postconditions"]
+
+
+@pytest.mark.parametrize("exit_codes", [(1,), (1, 2), (1, 0)])
+def test_model_can_report_the_observed_exit_after_review_or_repair(
+    tmp_path, monkeypatch, exit_codes,
+):
+    monkeypatch.setattr("osia.turn_terminality.CONFIG_DIR", str(tmp_path))
+    agent = OSIAAgent(model="fixture", lang="en")
+    calls = []
+    streamed = []
+    final = f"The last command exited with code {exit_codes[-1]}."
+
+    def run(text, **_kwargs):
+        calls.append(text)
+        if len(calls) > len(exit_codes) + 1:
+            pytest.fail("the model kept receiving a result it had already reviewed")
+        if len(calls) <= len(exit_codes):
+            code = exit_codes[len(calls) - 1]
+            agent._terminality_controller.record_typed_evidence(
+                outcome="command_completed", attempt_id=f"check-{len(calls)}",
+                evidence=f"exit {code}", reason_code="tool_receipt",
+                facts=[{"kind": "process", "properties": {"exit_code": code}}],
+            )
+        answer = "Draft." if len(calls) == 1 else final
+        agent.messages.append({"role": "assistant", "content": answer})
+        return answer
+
+    agent.run = run
+    result = agent.run_terminal_turn(
+        "Report the exit code.", turn_id="exit-check", on_sentence=streamed.append,
+    )
+    assert result == final and streamed == [final]
+    assert "exited with codes: 1" in calls[1]
+    if exit_codes == (1, 2):
+        assert "exited with codes: 1, 2" in calls[2]
+    snapshot = json.loads(next((tmp_path / "turn_terminality").glob("*.json")).read_text())
+    assert [entry["facts"][0]["properties"]["exit_code"]
+            for entry in snapshot["typed_evidence"]] == list(exit_codes)
+    assert not snapshot["proven_postconditions"]
+    terminal = agent.terminality_result("exit-check")
+    assert terminal["final_text"] == final
+    expected = "completed_unverified" if exit_codes[-1] else "success_verified"
+    assert scheduled_tasks.scheduled_turn_status(terminal) == expected
+
+
+def test_review_does_not_consume_a_model_requested_continuation(tmp_path, monkeypatch):
+    monkeypatch.setattr("osia.turn_terminality.CONFIG_DIR", str(tmp_path))
+    agent = OSIAAgent(model="fixture", lang="en")
+    path = tmp_path / "stale.txt"
+    path.write_text("before")
+    calls = []
+
+    def run(text, **_kwargs):
+        calls.append(text)
+        if len(calls) > 4:
+            pytest.fail("an unchanged stale observation prevented a final answer")
+        if len(calls) == 1:
+            args = {"path": str(path)}
+            agent._terminality_controller.record_execution_record(
+                "read_file", record("read_file", "before", args), arguments=args,
+            )
+            path.write_text("after")
+        if len(calls) == 2:
+            return '<osia_completion>{"outcomes":[],"status":"continue"}</osia_completion>'
+        return "The current value is unverified."
+
+    agent.run = run
+    assert agent.run_terminal_turn("Check this file.", turn_id="stale") == (
+        "The current value is unverified."
+    )
+    assert "stale" in calls[1]
+    assert "selected_model_continues" in calls[2]
+    assert scheduled_tasks.scheduled_turn_status(
+        agent.terminality_result("stale")
+    ) == "completed_unverified"
 
 
 def test_optional_result_notes_can_be_added_after_actions_without_creating_facts(tmp_path):

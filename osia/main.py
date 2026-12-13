@@ -5070,7 +5070,7 @@ def wake_mode(startup=None, maintenance=None):
                 return {"status": "user_cancelled"}
             acquired = handler_lock.acquire(timeout=0.2)
         if not acquired:
-            print(f"[CRON] busy â€” scheduled task skipped: {task_text[:60]}")
+            print("[CRON] desktop busy, scheduled task skipped")
             return {
                 "status": "failed",
                 "message": "OSIA was busy; scheduled task skipped",
@@ -5091,7 +5091,7 @@ def wake_mode(startup=None, maintenance=None):
                 try:
                     cron_agent.set_model(sel, provider=provider)
                 except Exception as e:
-                    print(f"[CRON] set_model({sel!r}) failed: {e}")
+                    print(f"[CRON] model selection failed: {type(e).__name__}")
                     return {"status": "failed", "message": "Could not select the scheduled task model."}
             cron_agent._disable_hierarchy_for_turn = True
             # Linked conversation (optional): load its history so context
@@ -5171,19 +5171,19 @@ def wake_mode(startup=None, maintenance=None):
                     ),
                 )
             terminal = _terminality_result(cron_agent, terminal_turn_id, reply)
-            terminal_state = str((terminal or {}).get("terminal_state") or "")
+            terminal_state = scheduled_tasks.scheduled_turn_status(terminal)
             if conversation_stale:
                 return {
-                    "status": terminal_state or "blocked_verified",
+                    "status": terminal_state,
                     "conversation_stale": True,
                     "message": "linked conversation not found; ran unlinked",
                 }
-            return {"status": terminal_state or "blocked_verified"}
+            return {"status": terminal_state}
         except scheduled_tasks.ScheduledOccurrenceCancelled:
             return {"status": "user_cancelled"}
         except Exception as e:
-            print(f"[CRON] task error: {e}")
-            return {"status": "failed", "message": str(e)}
+            print(f"[CRON] task error: {type(e).__name__}")
+            return {"status": "failed", "message": type(e).__name__}
         finally:
             cron_agent._disable_hierarchy_for_turn = False
             island_lifecycle.finish("cron", terminal_turn_id)

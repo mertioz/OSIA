@@ -923,6 +923,17 @@ def test_cron_notification_mirrors_the_terminal_result(
     assert notices[0]["status"] == wire_status
 
 
+@pytest.mark.parametrize("terminal, expected", [
+    (None, "outcome_unknown"),
+    ({}, "outcome_unknown"),
+    ({"terminal_state": "success_verified", "effect_status": "outcome_unknown"}, "outcome_unknown"),
+    ({"terminal_state": "user_cancelled", "effect_status": "outcome_unknown"}, "user_cancelled"),
+    ({"terminal_state": "hard_safety_block"}, "hard_safety_block"),
+])
+def test_task_status_keeps_missing_and_uncertain_effects_unconfirmed(terminal, expected):
+    assert scheduled_tasks.scheduled_turn_status(terminal) == expected
+
+
 def test_windows_volume_success_is_verified(monkeypatch):
     from osia import agent
     from osia.tool_contracts import (
