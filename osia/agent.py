@@ -3286,10 +3286,8 @@ def _call_gmail_tool(name: str, *args, **kwargs) -> str:
         result = func(*args, interactive=False, **kwargs)
         return _gmail_tool_result(result)
     except Exception as exc:
-        return (
-            "ERROR: Gmail native REST tool failed: "
-            f"{type(exc).__name__}. No Gmail data was changed."
-        )
+        # A lost response cannot establish that the remote service did nothing.
+        return f"ERROR: Gmail request failed ({type(exc).__name__}). Result unconfirmed."
 
 
 def tool_gmail_list_labels() -> str:
@@ -4501,7 +4499,7 @@ def _record_with_persisted_cancellation(record, persisted: dict, lang: str):
 
 
 def _typed_browser_receipt_outcome(result, *, allow_json_string: bool = False):
-    """Map a validated WOR-186 receipt; friendly text is never success proof."""
+    """Map an OSIA receipt. Only explicit adapters accept a JSON string."""
     from osia.tool_contracts import ExecutionOutcome
 
     candidate = result
@@ -4677,7 +4675,7 @@ def _late_completion_record(tool_name: str, kwargs: dict, future, contract, lang
     if form_record is not None:
         return form_record
     typed = _typed_browser_receipt_outcome(
-        result, allow_json_string=tool_name == "fill_form_field",
+        result, allow_json_string=tool_name == "fill_form_field" or tool_name in _GMAIL_WRITE_TOOL_NAMES,
     )
     is_error = _is_tool_error(result)
     if typed is not None:
@@ -5194,7 +5192,7 @@ def _execute_tool_once_record(
         return form_record
     is_error = _is_tool_error(result)
     typed_browser_outcome = _typed_browser_receipt_outcome(
-        result, allow_json_string=tool_name == "fill_form_field",
+        result, allow_json_string=tool_name == "fill_form_field" or tool_name in _GMAIL_WRITE_TOOL_NAMES,
     )
     if typed_browser_outcome is not None:
         outcome, dispatched = typed_browser_outcome

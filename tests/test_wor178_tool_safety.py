@@ -362,12 +362,16 @@ def test_provider_fallback_is_blocked_after_side_effect_dispatch(
     _install_stream(agent, [
         '<tool_call>{"tool":"write_file","path":"opaque","content":"WOR178_BARRIER_SECRET"}</tool_call>',
         TimeoutError("provider failed after dispatch"),
+        "The original write returned a receipt.",
     ], rounds)
     visible = []
     final = agent.run("Write one isolated fixture.", history=[], on_sentence=visible.append)
     assert len(calls) == 1
-    assert len(rounds) == 2
-    assert "did not replay" in final.lower()
+    # WOR-303 keeps the same model and receipts through a transient timeout.
+    # Only the response generation resumes. The original effect runs once.
+    assert len(rounds) == 3
+    assert (agent.provider, agent.model) == (provider, "wor178-fixture")
+    assert final == "The original write returned a receipt."
     assert secret not in final
     assert visible == [final]
     assert agent.last_run_diagnostic["reason_code"] == "provider_timeout"

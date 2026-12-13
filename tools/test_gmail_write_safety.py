@@ -87,163 +87,176 @@ class GmailWriteSafetyTests(unittest.TestCase):
 
         return patched(gmail, "_gmail_post", fake_post)
 
-    def test_interactive_gmail_write_requires_confirmation(self):
-        prompts: list[tuple[str, str, str]] = []
-        api_calls: list = []
+    def test_explicit_draft_uses_the_canonical_dispatch_in_all_legacy_modes(self):
+        # WOR-301 retired ordinary confirmation. Neither old UI state nor
+        # unattended flags can authorize a different request or veto this one.
+        for confirm in (True, False):
+            for unattended in (True, False):
+                for response in (None, True, False):
+                    calls = []
+                    prompts = []
+                    registry.set_confirmation_provider(
+                        lambda *args: prompts.append(args) or response
+                    )
+                    with (
+                        write_settings(confirm_writes=confirm, unattended=unattended),
+                        patched(gmail, "_require_compose_permission", lambda: None),
+                        self._patch_draft_create(calls),
+                    ):
+                        result = gmail.gmail_create_draft(
+                            "user@example.test", "Subject", "Body",
+                        )
+                    self.assertEqual(prompts, [])
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0][0], "/drafts")
+                    self.assertFalse(calls[0][-1])
+                    self.assertEqual(result["draftId"], "draft-1")
+                    self.assertTrue(result["changed"])
 
-        def provider(server_id, tool_name, summary):
-            prompts.append((server_id, tool_name, summary))
-            return True
+    def test_missing_oauth_scope_prevents_a_write(self):
+        calls = []
+        with patched(gmail, "get_oauth_token", lambda key: {}), self._patch_draft_create(calls):
+            result = gmail.gmail_create_draft("user@example.test", "Subject", "Body")
+        self.assertEqual(result, gmail.NOT_CONNECTED_ERROR)
+        self.assertEqual(calls, [])
 
-        registry.set_confirmation_provider(provider)
-        with write_settings(confirm_writes=True, unattended=False), patched(
-            gmail, "_require_compose_permission", lambda: None
-        ), self._patch_draft_create(api_calls):
-            result = gmail.gmail_create_draft(
-                "user@example.com", "Subject", "Body"
-            )
+    def test_invalid_draft_is_rejected_before_provider_io(self):
+        for address, subject, body in (
+            ("", "Subject", "Content"), ("invalid", "Subject", "Content"),
+            ("user@example.test", "", "Body"), ("user@example.test", "Subject", " "),
+        ):
+            calls = []
+            with patched(gmail, "_require_compose_permission", lambda: None), self._patch_draft_create(calls):
+                result = gmail.gmail_create_draft(address, subject, body)
+            self.assertIsInstance(result, str)
+            self.assertTrue(result.startswith("ERROR:"))
+            self.assertEqual(calls, [])
 
-        self.assertEqual(len(prompts), 1)
-        self.assertEqual(prompts[0][0:2], ("gmail", "gmail_create_draft"))
-        self.assertEqual(len(api_calls), 1)
-        self.assertIsInstance(result, dict)
-        self.assertTrue(result["changed"])
+    def test_missing_or_different_draft_identity_never_sends(self):
+        for observed in ({}, {"id": "different"}, {"id": None}):
+            sent = []
+            with (
+                patched(gmail, "_require_compose_permission", lambda: None),
+                patched(gmail, "_gmail_get", lambda *a, **kw: observed),
+                patched(gmail, "_gmail_post_no_retry", lambda *a, **kw: sent.append(True)),
+            ):
+                result = gmail.gmail_send_draft("draft_1")
+            self.assertEqual(sent, [])
+            self.assertIs(result["changed"], False)
+            self.assertEqual(result["receipt"]["dispatch_state"], "not_dispatched")
 
-    def test_legacy_auto_approve_value_cannot_skip_confirmation(self):
-        prompts: list[tuple[str, str, str]] = []
-        api_calls: list = []
+    def test_draft_creation_requires_a_valid_provider_id(self):
+        for response in ({}, {"id": ""}, {"id": {}}, {"id": "unusable id"}):
+            with (
+                patched(gmail, "_require_compose_permission", lambda: None),
+                patched(gmail, "_gmail_post", lambda *args, **kw: response),
+            ):
+                result = gmail.gmail_create_draft("user@example.test", "Subject", "Body")
+            self.assertIsNone(result["changed"])
+            self.assertEqual(result["status"], "outcome_unknown")
 
-        def provider(server_id, tool_name, summary):
-            prompts.append((server_id, tool_name, summary))
-            return True
-
-        registry.set_confirmation_provider(provider)
-        with write_settings(confirm_writes=False, unattended=False), patched(
-            gmail, "_require_compose_permission", lambda: None
-        ), self._patch_draft_create(api_calls):
-            result = gmail.gmail_create_draft(
-                "user@example.com", "Subject", "Body"
-            )
-
-        self.assertEqual(len(prompts), 1)
-        self.assertEqual(len(api_calls), 1)
-        self.assertIsInstance(result, dict)
-        self.assertTrue(result["changed"])
-
-    def test_unattended_off_without_provider_denies_without_api_call(self):
-        api_calls: list = []
-
-        with write_settings(confirm_writes=True, unattended=False), patched(
-            gmail, "_require_compose_permission", lambda: None
-        ), self._patch_draft_create(api_calls):
-            result = gmail.gmail_create_draft(
-                "user@example.com", "Subject", "Body"
-            )
-
-        self.assertIsInstance(result, str)
-        self.assertTrue(result.startswith("ERROR:"))
-        self.assertEqual(api_calls, [])
-
-    def test_legacy_unattended_on_without_provider_fails_closed(self):
-        api_calls: list = []
-
-        with write_settings(confirm_writes=True, unattended=True), patched(
-            gmail, "_require_compose_permission", lambda: None
-        ), self._patch_draft_create(api_calls):
-            result = gmail.gmail_create_draft(
-                "user@example.com", "Subject", "Body"
-            )
-
-        self.assertIsInstance(result, str)
-        self.assertTrue(result.startswith("ERROR:"))
-        self.assertEqual(api_calls, [])
-
-    def test_unattended_off_without_target_denies_without_api_call(self):
-        api_calls: list = []
-        registry.set_confirmation_provider(lambda *_args: None)
-
-        with write_settings(confirm_writes=True, unattended=False), patched(
-            gmail, "_require_compose_permission", lambda: None
-        ), self._patch_draft_create(api_calls):
-            result = gmail.gmail_create_draft(
-                "user@example.com", "Subject", "Body"
-            )
-
-        self.assertIsInstance(result, str)
-        self.assertTrue(result.startswith("ERROR:"))
-        self.assertEqual(api_calls, [])
-
-    def test_legacy_unattended_on_without_target_fails_closed(self):
-        api_calls: list = []
-        registry.set_confirmation_provider(lambda *_args: None)
-
-        with write_settings(confirm_writes=True, unattended=True), patched(
-            gmail, "_require_compose_permission", lambda: None
-        ), self._patch_draft_create(api_calls):
-            result = gmail.gmail_create_draft(
-                "user@example.com", "Subject", "Body"
-            )
-
-        self.assertIsInstance(result, str)
-        self.assertTrue(result.startswith("ERROR:"))
-        self.assertEqual(api_calls, [])
-
-    def test_user_denial_overrides_unattended_on_without_api_call(self):
-        api_calls: list = []
-        registry.set_confirmation_provider(lambda *_args: False)
-
-        with write_settings(confirm_writes=True, unattended=True), patched(
-            gmail, "_require_compose_permission", lambda: None
-        ), self._patch_draft_create(api_calls):
-            result = gmail.gmail_create_draft(
-                "user@example.com", "Subject", "Body"
-            )
-
-        self.assertEqual(api_calls, [])
-        self.assertIsInstance(result, dict)
-        self.assertFalse(result["changed"])
-        self.assertEqual(result["reason"], "user_declined_confirmation")
-
-    def test_denial_makes_zero_api_calls(self):
-        api_calls: list = []
-        registry.set_confirmation_provider(lambda *_args: False)
-
-        with write_settings(confirm_writes=True, unattended=False), patched(
-            gmail, "_require_compose_permission", lambda: None
-        ), self._patch_draft_create(api_calls):
-            result = gmail.gmail_create_draft(
-                "user@example.com", "Subject", "Body"
-            )
-
-        self.assertEqual(api_calls, [])
-        self.assertIsInstance(result, dict)
-        self.assertFalse(result["changed"])
-        self.assertEqual(result["reason"], "user_declined_confirmation")
-
-    def test_send_denial_makes_zero_api_calls(self):
-        fetch_calls: list = []
-        send_calls: list = []
-        registry.set_confirmation_provider(lambda *_args: False)
-
-        def fake_fetch(*_args, **_kwargs):
-            fetch_calls.append(True)
-            return {}
-
-        def fake_send(*_args, **_kwargs):
-            send_calls.append(True)
-            return {}
-
-        with write_settings(confirm_writes=True, unattended=False), patched(
-            gmail, "_require_compose_permission", lambda: None
-        ), patched(gmail, "_fetch_draft_summary", fake_fetch), patched(
-            gmail, "_gmail_post_no_retry", fake_send
+    def test_unconfirmed_send_is_not_retried_and_never_reported_as_sent(self):
+        sent = []
+        with (
+            patched(gmail, "_require_compose_permission", lambda: None),
+            patched(gmail, "_gmail_get", lambda *args, **kw: {"id": "draft_1"}),
+            patched(gmail, "_gmail_post_no_retry", lambda *a, **kw: sent.append(kw["json_body"]) or {}),
         ):
             result = gmail.gmail_send_draft("draft_1")
+        self.assertEqual(sent, [{"id": "draft_1"}])
+        self.assertIsNone(result["changed"])
+        self.assertEqual(result["receipt"]["outcome"], "outcome_unknown")
 
-        self.assertEqual(fetch_calls, [])
-        self.assertEqual(send_calls, [])
-        self.assertIsInstance(result, dict)
-        self.assertFalse(result["changed"])
+    def test_delivery_receipt_and_draft_metadata_stay_distinct(self):
+        with (
+            patched(gmail, "_require_compose_permission", lambda: None),
+            patched(gmail, "_gmail_get", lambda *a, **kw: {"id": "draft_1", "message": {"id": "before"}}),
+            patched(gmail, "_gmail_post_no_retry", lambda *a, **kw: {"id": "after"}),
+        ):
+            result = gmail.gmail_send_draft("draft_1")
+        self.assertEqual(result["status"], "draft_sent")
+        self.assertEqual(result["messageId"], "after")
+        self.assertTrue(result["changed"])
+
+    def test_labels_require_the_requested_message_and_observed_final_state(self):
+        for response, verified in (
+            ({"id": "other", "labelIds": []}, False),
+            ({"id": "one"}, False),
+            ({"id": "one", "labelIds": [None]}, False),
+            ({"id": "one", "labelIds": ["UNREAD"]}, False),
+            ({"id": "one", "labelIds": ["STARRED"]}, True),
+        ):
+            with (
+                patched(gmail, "_require_modify_permission", lambda: None),
+                patched(gmail, "_gmail_post", lambda *a, **kw: response),
+            ):
+                result = gmail.gmail_mark_read("one")
+            self.assertEqual(result["changed"], True if verified else None)
+            self.assertEqual(result["status"], "mark_read" if verified else "outcome_unknown")
+
+    def test_ambiguous_label_result_is_unknown_on_immediate_and_late_paths(self):
+        from concurrent.futures import Future
+        from osia import agent
+        from osia.tool_contracts import ExecutionOutcome, effective_contract, get_tool_spec
+
+        name, args = "gmail_mark_unread", {"message_id": "one"}
+        contract = effective_contract(get_tool_spec(name), args)
+        with (
+            patched(gmail, "_require_modify_permission", lambda: None),
+            patched(gmail, "_gmail_post", lambda *a, **kw: {"id": "one", "labelIds": []}),
+        ):
+            record = agent._execute_tool_once_record(name, args, timeout_s=5, contract=contract)
+            future = Future()
+            future.set_result(agent.tool_gmail_mark_unread("one"))
+            late = agent._late_completion_record(name, args, future, contract, "en")
+        for result in (record, late):
+            self.assertTrue(result.dispatched)
+            self.assertTrue(result.is_error)
+            self.assertEqual(result.outcome, ExecutionOutcome.OUTCOME_UNKNOWN)
+
+    def test_exact_label_changes_need_a_matching_provider_receipt(self):
+        for operation, labels, expected in (
+            (gmail.gmail_apply_label, ["other"], None),
+            (gmail.gmail_apply_label, ["important"], True),
+            (gmail.gmail_remove_label, ["important"], None),
+            (gmail.gmail_remove_label, [], True),
+        ):
+            with (
+                patched(gmail, "_require_modify_permission", lambda: None),
+                patched(gmail, "_resolve_user_label_exact",
+                        lambda *a, **k: {"id": "important", "name": "Work"}),
+                patched(gmail, "_gmail_post", lambda *a, **kw: {"id": "one", "labelIds": labels}),
+            ):
+                result = operation("one", "Work")
+            self.assertIs(result["changed"], expected)
+
+    def test_worker_exception_does_not_claim_an_absent_effect(self):
+        from osia import agent
+
+        def interrupted(*args, **kwargs):
+            raise RuntimeError("private diagnostic")
+
+        with patched(gmail, "gmail_send_draft", interrupted):
+            result = agent.tool_gmail_send_draft("draft_1")
+        self.assertIn("unconfirmed", result)
+        self.assertNotIn("private diagnostic", result)
+        self.assertNotIn("No Gmail data was changed", result)
+
+    def test_missing_draft_is_not_dispatched_at_the_tool_boundary(self):
+        from osia import agent
+        from osia.tool_contracts import ExecutionOutcome, effective_contract, get_tool_spec
+
+        name, args = "gmail_send_draft", {"draft_id": "expected"}
+        with (
+            patched(gmail, "_require_compose_permission", lambda: None),
+            patched(gmail, "_gmail_get", lambda *a, **kw: {"id": "different"}),
+            patched(gmail, "_gmail_post_no_retry", lambda *a, **kw: self.fail("unexpected send")),
+        ):
+            record = agent._execute_tool_once_record(
+                name, args, timeout_s=5, contract=effective_contract(get_tool_spec(name), args),
+            )
+        self.assertFalse(record.dispatched)
+        self.assertEqual(record.outcome, ExecutionOutcome.CONFIRMED_FAILURE_BEFORE_EFFECT)
 
     def test_send_uses_single_no_retry_call(self):
         send_calls: list = []

@@ -18,6 +18,7 @@ from osia.chatgpt_account.app_server_client import _canonical_native_tools
 from osia.computer_use_v4_integration import computer_use_v4_turn_scope
 
 from osia.mcp_client import registry as mcp_registry
+from osia.slash_commands import SlashTurnDirectivesV1, chat_command_scope, current_chat_commands
 from osia.tool_contracts import (
     DORMANT_VISUAL_V3_TOOL_NAMES,
     effective_static_tool_specs,
@@ -99,12 +100,23 @@ def _runtime_available_chat_names() -> set[str]:
 
     expected = set()
     for spec in get_static_registry().values():
+        if spec.name == "create_chat_skill" and not current_chat_commands().skill_creator:
+            continue  # explicit /skillcreator capability, independent of the prompt text
         if spec.name.startswith("computer_"):
             continue  # no V4 vision-bound turn is active in the test runtime
         if spec.name in DORMANT_VISUAL_V3_TOOL_NAMES:
             continue  # dormant primitive: genuine runtime unavailability
         expected.add(spec.name)
     return expected
+
+
+def test_skill_creator_availability_changes_only_with_the_user_control():
+    ordinary = _surface_for(TRIVIAL)
+    with chat_command_scope("", SlashTurnDirectivesV1(skill_creator=True)):
+        enabled = _runtime_available_chat_names()
+        assert enabled == ordinary | {"create_chat_skill"}
+        assert enabled == _surface_for(TRIVIAL) == _surface_for(CODING)
+    assert _surface_for(CODING) == ordinary
 
 
 def test_trivial_and_complex_requests_expose_the_same_complete_set():

@@ -423,6 +423,40 @@ def gmail_get_message_metadata(
     return _safe_gmail_result(run)
 
 
+def _unconfirmed_write(*, dispatched: bool = True) -> dict:
+    """Keep ambiguous provider replies separate from verified mailbox changes."""
+    return {
+        "status": "outcome_unknown" if dispatched else "not_dispatched",
+        "changed": None if dispatched else False,
+        "receipt": {
+            "schema_version": 1,
+            "dispatch_state": "effect_unknown" if dispatched else "not_dispatched",
+            "outcome": "outcome_unknown" if dispatched else "confirmed_failure_before_effect",
+            "reason_code": "gmail_result_unconfirmed" if dispatched else "gmail_draft_mismatch",
+        },
+    }
+
+
+def _has_gmail_id(data: object) -> bool:
+    return (
+        isinstance(data, dict)
+        and isinstance(data.get("id"), str)
+        and bool(_GMAIL_ID_RE.fullmatch(data["id"]))
+    )
+
+
+def _observed_labels(data: object, message_id: str, *, added=(), removed=()) -> bool:
+    if not isinstance(data, dict) or data.get("id") != message_id:
+        return False
+    labels = data.get("labelIds")
+    return (
+        isinstance(labels, list)
+        and all(isinstance(value, str) for value in labels)
+        and all(label in labels for label in added)
+        and not any(label in labels for label in removed)
+    )
+
+
 def gmail_create_draft(
     to: str | list[str],
     subject: str,
@@ -464,6 +498,8 @@ def gmail_create_draft(
             scopes=GMAIL_COMPOSE_SCOPES,
             interactive=interactive,
         )
+        if not _has_gmail_id(data):
+            return _unconfirmed_write()
         message = data.get("message") if isinstance(data, dict) else {}
         message = message if isinstance(message, dict) else {}
         return {
@@ -513,6 +549,8 @@ def gmail_send_draft(
         except Exception:
             _cancel_gmail_execution_permit()
             raise
+        if not isinstance(draft, dict) or draft.get("draftId") != clean_id:
+            return _unconfirmed_write(dispatched=False)
         _consume_gmail_execution_permit(
             "gmail_send_draft", {"draft_id": clean_id},
         )
@@ -522,6 +560,8 @@ def gmail_send_draft(
             scopes=GMAIL_COMPOSE_SCOPES,
             interactive=interactive,
         )
+        if not _has_gmail_id(data):
+            return _unconfirmed_write()
         return {
             "status": "draft_sent",
             "changed": True,
@@ -776,7 +816,7 @@ def _fetch_draft_summary(draft_id: str, *, interactive: bool) -> dict:
     message = data.get("message") if isinstance(data, dict) else {}
     message = message if isinstance(message, dict) else {}
     return {
-        "draftId": data.get("id") or draft_id,
+        "draftId": data.get("id"),
         "messageId": message.get("id"),
         "threadId": message.get("threadId"),
         "to": _message_header_value(message, "To"),
@@ -825,12 +865,14 @@ def _gmail_confirmed_message_modify(
             remove_labels=remove_labels,
             interactive=interactive,
         )
+        if not _observed_labels(data, clean_id, added=add_labels, removed=remove_labels):
+            return _unconfirmed_write()
         return {
             "status": action,
             "changed": True,
-            "messageId": data.get("id") or clean_id,
+            "messageId": data["id"],
             "threadId": data.get("threadId"),
-            "labelIds": data.get("labelIds") if isinstance(data.get("labelIds"), list) else [],
+            "labelIds": data["labelIds"],
         }
 
     return _safe_gmail_result(run)
@@ -873,20 +915,24 @@ def _gmail_confirmed_label_modify(
         _consume_gmail_execution_permit(
             tool_name, {"message_id": clean_id, "label": clean_label},
         )
+        added = (label_info["id"],) if add else ()
+        removed = () if add else (label_info["id"],)
         data = _modify_message_labels(
             clean_id,
-            add_labels=(label_info["id"],) if add else (),
-            remove_labels=() if add else (label_info["id"],),
+            add_labels=added,
+            remove_labels=removed,
             interactive=interactive,
         )
+        if not _observed_labels(data, clean_id, added=added, removed=removed):
+            return _unconfirmed_write()
         return {
             "status": action,
             "changed": True,
-            "messageId": data.get("id") or clean_id,
+            "messageId": data["id"],
             "threadId": data.get("threadId"),
             "label": label_info["name"],
             "labelId": label_info["id"],
-            "labelIds": data.get("labelIds") if isinstance(data.get("labelIds"), list) else [],
+            "labelIds": data["labelIds"],
         }
 
     return _safe_gmail_result(run)
