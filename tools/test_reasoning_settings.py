@@ -481,8 +481,8 @@ class ReasoningSettingsTests(unittest.TestCase):
         )
         self.assertEqual(captured["model"], "gemini-3.5-flash")
         self.assertEqual(captured["messages"][0]["role"], "user")
-        self.assertTrue(captured["messages"][0]["content"].startswith("hello"))
-        self.assertIn("[TURN RESPONSE LANGUAGE]", captured["messages"][0]["content"])
+        self.assertEqual(captured["messages"][0]["content"], "hello")
+        self.assertNotIn("[TURN RESPONSE LANGUAGE]", captured["messages"][0]["content"])
         self.assertTrue(captured["stream"])
         self.assertEqual(captured["reasoning_effort"], "high")
 

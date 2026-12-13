@@ -51,7 +51,7 @@ class MobileModelCatalogueTests(unittest.TestCase):
                 side_effect=lambda provider: bool(str(keys.get(provider) or "").strip()),
             ),
             patch.object(catalogue, "get_all_models", return_value=models),
-            patch.object(catalogue, "invalidate_ollama_models_cache"),
+            patch.object(catalogue, "invalidate_local_models_cache"),
             patch.object(catalogue, "account_snapshot", return_value=account or _account()),
             patch.object(catalogue, "get_reasoning_options", return_value=[]),
             patch.object(catalogue, "resolve_reasoning_option_id", return_value="auto"),
@@ -163,7 +163,7 @@ class MobileModelCatalogueTests(unittest.TestCase):
         with (
             patch.object(catalogue, "load_api_keys", return_value={}),
             patch.object(catalogue, "get_all_models", return_value=[]),
-            patch.object(catalogue, "invalidate_ollama_models_cache") as invalidate,
+            patch.object(catalogue, "invalidate_local_models_cache") as invalidate,
             patch.object(catalogue, "account_snapshot", return_value=_account()),
             patch.object(catalogue, "load_settings", return_value={}),
         ):
@@ -184,21 +184,17 @@ class MobileModelCatalogueTests(unittest.TestCase):
     def test_exact_provider_model_selection_is_validated_and_persisted(self):
         current = {
             "models": [
-                {"providerId": "deepseek", "id": "shared"},
+                {"providerId": "chatgpt_account", "id": "shared"},
                 {"providerId": "openai", "id": "shared"},
             ]
         }
-        writes = []
         with (
             patch.object(catalogue, "build_catalogue", return_value=current),
-            patch.object(catalogue, "set_setting", side_effect=lambda k, v: writes.append((k, v))),
+            patch.object(catalogue, "set_model_selection") as save,
         ):
-            self.assertTrue(catalogue.validate_and_select("deepseek", "shared"))
+            self.assertTrue(catalogue.validate_and_select("openai", "shared"))
             self.assertFalse(catalogue.validate_and_select("groq", "shared"))
-        self.assertEqual(writes, [
-            ("selected_model", "shared"),
-            ("selected_model_provider", "deepseek"),
-        ])
+        save.assert_called_once_with("shared", "openai")
 
     def test_reasoning_is_validated_and_chatgpt_key_is_namespaced(self):
         current = {
@@ -208,11 +204,9 @@ class MobileModelCatalogueTests(unittest.TestCase):
                 "reasoning": {"options": [{"id": "auto"}, {"id": "high"}]},
             }]
         }
-        saved = []
         with (
             patch.object(catalogue, "build_catalogue", return_value=current),
-            patch.object(catalogue, "get_reasoning_settings", return_value={"models": {}}),
-            patch.object(catalogue, "set_reasoning_settings", side_effect=saved.append),
+            patch.object(catalogue, "set_model_reasoning_option") as save,
         ):
             self.assertTrue(
                 catalogue.validate_and_set_reasoning(
@@ -224,7 +218,7 @@ class MobileModelCatalogueTests(unittest.TestCase):
                     "chatgpt_account", "shared", "unsupported"
                 )
             )
-        self.assertEqual(saved[0]["models"], {"chatgpt_account:shared": "high"})
+        save.assert_called_once_with("chatgpt_account:shared", "high")
 
     def test_api_key_change_listener_receives_provider_id_only(self):
         events = []

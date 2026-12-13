@@ -260,15 +260,31 @@ def _ensure_config_dir():
     os.makedirs(CONFIG_DIR, exist_ok=True)
 
 
-def load_api_keys() -> dict:
-    """Return the saved API-key dict, or {} if the file is missing/corrupt."""
-    if not os.path.exists(API_KEYS_FILE):
-        return {}
+class ProfileReadError(OSError):
+    """The existing local store could not be read safely for an update."""
+
+
+def _read_profile_object(path: str) -> dict:
+    """Only a genuinely missing store is empty. Never include values in errors."""
     try:
-        with open(API_KEYS_FILE, "r", encoding="utf-8", errors="replace") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        with open(path, "r", encoding="utf-8-sig") as file:
+            data = json.load(file)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ProfileReadError(f"Local profile unreadable ({type(exc).__name__})") from None
+    if not isinstance(data, dict):
+        raise ProfileReadError("Invalid local profile format")
+    return data
+
+
+def load_api_keys() -> dict:
+    """Return saved keys, or an empty view outside a write transaction on error."""
+    try:
+        return _read_profile_object(API_KEYS_FILE)
+    except ProfileReadError:
+        if getattr(_settings_write_state, "held", False):
+            raise
         return {}
 
 
@@ -325,17 +341,10 @@ def notify_config_changed(key: str) -> None:
 
 
 def save_api_keys(keys: dict) -> None:
-    """Persist API keys to disk and chmod the file to 0600."""
-    _ensure_config_dir()
-    with open(API_KEYS_FILE, "w", encoding="utf-8") as f:
-        json.dump(keys, f, indent=2)
-    if sys.platform != "win32":
-        try:
-            os.chmod(API_KEYS_FILE, stat.S_IRUSR | stat.S_IWUSR)
-        except Exception:
-            pass
-    else:
-        print("[config] ACL hardening (0o600) not applied on Windows")
+    """Persist API and MCP keys without truncating the working store."""
+    with settings_transaction():
+        _read_profile_object(API_KEYS_FILE)
+        _write_profile_object(API_KEYS_FILE, keys)
 
 
 def get_api_key(provider: str) -> str:
@@ -345,13 +354,14 @@ def get_api_key(provider: str) -> str:
 
 def set_api_key(provider: str, key: str) -> None:
     """Set or clear a provider's API key (empty string clears it)."""
-    keys = load_api_keys()
-    if key:
-        keys[provider] = key
-    else:
-        keys.pop(provider, None)
-    save_api_keys(keys)
-    _notify_api_key_changed(provider)
+    with settings_transaction():
+        keys = load_api_keys()
+        if key:
+            keys[provider] = key
+        else:
+            keys.pop(provider, None)
+        save_api_keys(keys)
+        after_settings_transaction(lambda: _notify_api_key_changed(provider))
 
 
 # ── MCP / Connectors secret storage (WOR-44) ───────────────────────────────
@@ -375,13 +385,14 @@ def set_mcp_token(server_id: str, token: str) -> None:
     """Set or clear an MCP server's token (empty string clears it)."""
     if not server_id:
         return
-    keys = load_api_keys()
-    name = f"{_MCP_TOKEN_PREFIX}{server_id}"
-    if token:
-        keys[name] = token
-    else:
-        keys.pop(name, None)
-    save_api_keys(keys)
+    with settings_transaction():
+        keys = load_api_keys()
+        name = f"{_MCP_TOKEN_PREFIX}{server_id}"
+        if token:
+            keys[name] = token
+        else:
+            keys.pop(name, None)
+        save_api_keys(keys)
 
 
 def delete_mcp_token(server_id: str) -> None:
@@ -402,47 +413,24 @@ def delete_mcp_token(server_id: str) -> None:
 # CRITICAL: writes are IMMEDIATE and ATOMIC. Linear rotates the refresh token
 # (~24h) and invalidates the old one, so a stale or half-written on-disk token
 # after a restart/crash forces a full re-auth. ``_save_oauth_store`` writes to a
-# temp file, fsyncs, chmods 0600, then ``os.replace``s it into place (atomic on
-# POSIX and Windows). Token VALUES are never logged here (only the Windows ACL
-# notice, matching ``save_api_keys``).
+# private temporary file and atomically replaces the old store. The desktop
+# and server serialize read-modify-write operations with settings_transaction.
 OAUTH_TOKENS_FILE = os.path.join(CONFIG_DIR, "oauth_tokens.json")
 _oauth_lock = threading.Lock()
 
 
 def _load_oauth_store() -> dict:
-    """Return the whole ``oauth_tokens.json`` dict, or {} if missing/corrupt."""
-    if not os.path.exists(OAUTH_TOKENS_FILE):
-        return {}
     try:
-        with open(OAUTH_TOKENS_FILE, "r", encoding="utf-8", errors="replace") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        return _read_profile_object(OAUTH_TOKENS_FILE)
+    except ProfileReadError:
+        if getattr(_settings_write_state, "held", False):
+            raise
         return {}
 
 
 def _save_oauth_store(store: dict) -> None:
-    """Persist the OAuth token store atomically and chmod it to 0600.
-
-    Temp-file + fsync + ``os.replace`` so a crash mid-write can never corrupt
-    the live file and lose a rotated refresh token (see the note above)."""
-    _ensure_config_dir()
-    tmp = OAUTH_TOKENS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(store, f, indent=2)
-        f.flush()
-        try:
-            os.fsync(f.fileno())
-        except Exception:
-            pass
-    if sys.platform != "win32":
-        try:
-            os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
-        except Exception:
-            pass
-    else:
-        print("[config] ACL hardening (0o600) not applied on Windows")
-    os.replace(tmp, OAUTH_TOKENS_FILE)
+    """Commit a complete token store while the profile transaction is held."""
+    _write_profile_object(OAUTH_TOKENS_FILE, store)
 
 
 def get_mcp_oauth(server_id: str) -> dict:
@@ -457,11 +445,10 @@ def get_mcp_oauth(server_id: str) -> dict:
 def set_mcp_oauth(server_id: str, blob: dict) -> None:
     """Set (or clear, when ``blob`` is falsy) an MCP server's OAuth blob.
 
-    Read-modify-write of the shared store is guarded by ``_oauth_lock`` so two
-    connectors writing concurrently can't clobber each other's entry."""
+    The profile transaction also includes updates made by the other process."""
     if not server_id:
         return
-    with _oauth_lock:
+    with settings_transaction(), _oauth_lock:
         store = _load_oauth_store()
         if blob:
             store[server_id] = blob
@@ -491,6 +478,26 @@ def set_oauth_token(key: str, blob: dict) -> None:
     set_mcp_oauth(key, blob)
 
 
+@contextmanager
+def edit_oauth_entry(key: str):
+    """Edit a connector's fields without replacing a concurrent token or client."""
+    if not key:
+        raise ValueError("An OAuth integration ID is required")
+    with settings_transaction():
+        store = _load_oauth_store()
+        blob = store.get(key, {})
+        if not isinstance(blob, dict):
+            raise ProfileReadError("Invalid OAuth entry")
+        original = copy.deepcopy(blob)
+        yield blob
+        if blob != original:
+            if blob:
+                store[key] = blob
+            else:
+                store.pop(key, None)
+            _save_oauth_store(store)
+
+
 def delete_oauth_token(key: str) -> None:
     """Remove a generic OAuth blob by key, if any."""
     delete_mcp_oauth(key)
@@ -518,102 +525,56 @@ def set_oauth_client(key: str, client: dict) -> None:
     """Persist generic OAuth client fields for ``key`` without touching tokens."""
     if not key:
         return
-    blob = get_oauth_token(key)
-    if not isinstance(blob, dict):
-        blob = {}
-    clean = dict(client) if isinstance(client, dict) else {}
-    if clean:
-        blob["client"] = clean
-    else:
-        blob.pop("client", None)
-    set_oauth_token(key, blob)
+    with edit_oauth_entry(key) as blob:
+        clean = dict(client) if isinstance(client, dict) else {}
+        if clean:
+            blob["client"] = clean
+        else:
+            blob.pop("client", None)
 
 
-# ── settings.json read cache (mtime+size based) ────────────────────────────
-# load_settings() is on the hot per-message server path and was opening
-# settings.json on EVERY call (config.py callers: get_setting, iter_keys, the
-# per-skill is_skill_enabled loop, …). On Windows each open triggers an
-# antivirus scan, so the repeated reads cost real time. This cache parses the
-# file at most once per (file identity, mtime_ns, size): the fast path only
-# calls os.stat() (cheap, no content scan) and reuses the last parse. It is a TRANSPARENT
-# read-path optimization — load_settings() still returns the same value and
-# still reflects on-disk changes (the stat catches external/cross-process
-# edits; save_settings invalidates it for in-process writes).
+# Immutable-by-convention, normalized snapshot. The only public read paths
+# copy either one requested value or the whole profile before returning it.
 _settings_cache_lock = threading.Lock()
-# Identity and revision of the file the cache was built from, or None when
-# nothing valid is cached yet (first read, missing file, corrupt parse, write).
-_settings_cache_signature: "tuple | None" = None
-# Last good RAW parse of the file (defaults NOT merged in). Never handed out
-# directly — load_settings() deep-copies it so callers can't mutate the cache.
+_settings_cache_signature: tuple | None = None
 _settings_cache_data: dict = {}
 
 
 def _read_settings_file() -> dict:
-    """Return the raw dict stored in settings.json (no defaults merged), or
-    ``{}`` when the file is missing / empty / corrupt.
+    """Read the raw settings object without treating an I/O failure as an empty file."""
+    return _read_profile_object(SETTINGS_FILE)
 
-    Served from a file revision cache: when the file is unchanged since the last
-    read it is NOT reopened — only ``os.stat`` runs — and an independent
-    deep copy of the cached parse is returned. The copy guarantees callers can
-    freely mutate ``load_settings()``'s result without corrupting the cache,
-    exactly as when every call re-parsed the file.
-    """
+
+def _settings_snapshot() -> dict:
+    """Share a normalized file revision. Writers always read the locked file."""
     global _settings_cache_signature, _settings_cache_data
+    writing = getattr(_settings_write_state, "held", False)
+    signature = None
+    if not writing:
+        try:
+            st = os.stat(SETTINGS_FILE)
+        except OSError:
+            pass  # Recheck on open. Do not retain or publish a stale revision.
+        else:
+            signature = (
+                os.fspath(SETTINGS_FILE), st.st_dev, st.st_ino, st.st_mtime_ns,
+                st.st_ctime_ns, st.st_size, ACOUSTIC_WAKE_AVAILABLE,
+            )
+            with _settings_cache_lock:
+                if signature == _settings_cache_signature:
+                    return _settings_cache_data
+
     try:
-        st = os.stat(SETTINGS_FILE)
-    except OSError:
-        # Missing/unreadable — match the old "file absent → defaults only"
-        # path and forget any stale cache so a later (re)created file is read.
-        with _settings_cache_lock:
-            _settings_cache_signature = None
-            _settings_cache_data = {}
-        return {}
-
-    signature = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
-    with _settings_cache_lock:
-        # Transactions must start from disk, including on filesystems with
-        # coarse timestamps or no stable inode numbers.
-        if signature == _settings_cache_signature and not getattr(_settings_write_state, "held", False):
-            return copy.deepcopy(_settings_cache_data)
-
-    # Slow path: file changed (or first read). Do the open+parse OUTSIDE the
-    # lock so concurrent readers never block on disk I/O; the worst case is two
-    # threads parsing the same bytes, which is harmless (same result stored).
-    data: dict = {}
-    try:
-        with open(SETTINGS_FILE, "r", encoding="utf-8", errors="replace") as f:
-            loaded = json.load(f)
-        if isinstance(loaded, dict):
-            data = loaded
-    except Exception:
-        # Corrupt or mid-write file: behave like before (defaults only) and do
-        # NOT poison the cache — drop the signature so the next call retries.
-        with _settings_cache_lock:
-            _settings_cache_signature = None
-            _settings_cache_data = {}
-        return {}
-
-    with _settings_cache_lock:
-        _settings_cache_signature = signature
-        _settings_cache_data = data
-        return copy.deepcopy(data)
-
-
-def load_settings() -> dict:
-    """Return the saved settings dict, merging in defaults.
-
-    Reads are served from a revision cache (see :func:`_read_settings_file`)
-    so an unchanged ``settings.json`` is opened at most once — a transparent
-    optimization that matters on Windows, where every file open triggers an
-    antivirus scan. The return value is always a fresh, independent dict, so
-    callers may mutate it (e.g. :func:`set_setting`) without touching the cache.
-    """
-    persisted = _read_settings_file()
+        persisted = _read_settings_file()
+    except ProfileReadError:
+        if writing:
+            raise
+        # The GUI can still open on a damaged profile. A later successful
+        # read or external repair will be visible without restarting.
+        signature = None
+        persisted = {}
     base = dict(DEFAULT_SETTINGS)
     base.update(persisted)
-    # These fields belonged only to the abandoned personal-session browser.
-    # The supported isolated browser uses its normal automatic detection, so
-    # old family/session choices are ignored and never trigger extension setup.
     for legacy_key in (
         "personal_browser_enabled",
         "personal_browser_preference",
@@ -623,7 +584,18 @@ def load_settings() -> dict:
     base["wake_word_enabled"] = bool(base.get("wake_word_enabled")) and ACOUSTIC_WAKE_AVAILABLE
     base["reasoning"] = normalize_reasoning_settings(base.get("reasoning"))
     from osia.deepseek import migrate_settings
-    return migrate_settings(base)
+
+    normalized = migrate_settings(base)
+    if not writing:
+        with _settings_cache_lock:
+            _settings_cache_signature = signature
+            _settings_cache_data = normalized if signature else {}
+    return normalized
+
+
+def load_settings() -> dict:
+    """Return an independent copy of the current PC settings, including defaults."""
+    return copy.deepcopy(_settings_snapshot())
 
 
 _settings_write_lock = threading.RLock()
@@ -632,7 +604,7 @@ _settings_write_state = threading.local()
 
 @contextmanager
 def settings_transaction():
-    """Serialize read/modify/write across Desktop and the Mobile server."""
+    """Serialize profile updates across Desktop and the Mobile server."""
     notifications = []
     try:
         with _settings_write_lock:
@@ -683,6 +655,7 @@ def edit_settings():
 
 def save_settings(settings: dict) -> None:
     with settings_transaction():
+        _read_profile_object(SETTINGS_FILE)
         _write_settings(settings)
 
 
@@ -690,33 +663,22 @@ def desktop_autostart_pending_file() -> Path:
     return Path(SETTINGS_FILE).with_name("desktop-autostart.pending")
 
 
-def _write_settings(settings: dict) -> None:
-    global _settings_cache_signature, _settings_cache_data
-    from osia.deepseek import migrate_settings
-    settings = migrate_settings(settings)
-    # Atomic write (temp + fsync + os.replace), mirroring _save_oauth_store: a
-    # crash mid-write can never corrupt settings.json, and a concurrent reader in
-    # the OTHER process never observes a half-written/torn file — the desktop and
-    # the mobile server share this file (e.g. the MCP ``mcp_servers[].enabled``
-    # mirror, Phase 1). os.replace is atomic on POSIX and Windows; the temp lives
-    # in the same CONFIG_DIR as the target so the replace stays a same-filesystem
-    # rename. The settings transaction also serializes writers, including the
-    # read that supplies the settings being modified.
+def _write_profile_object(path: str, values: dict, *, settings_file: bool = False) -> None:
+    """Write privately beside the destination, then publish the complete file."""
+    if not isinstance(values, dict):
+        raise ValueError("A local profile store must be a JSON object")
     descriptor, tmp = tempfile.mkstemp(
-        prefix=f".{Path(SETTINGS_FILE).name}.",
+        prefix=f".{Path(path).name}.",
         suffix=".tmp",
-        dir=str(Path(SETTINGS_FILE).parent),
+        dir=str(Path(path).parent),
         text=True,
     )
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as f:
             descriptor = -1
-            json.dump(settings, f, indent=2)
+            json.dump(values, f, indent=2, allow_nan=False)
             f.flush()
-            try:
-                os.fsync(f.fileno())
-            except Exception:
-                pass
+            os.fsync(f.fileno())
         if sys.platform != "win32":
             try:
                 os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
@@ -725,7 +687,7 @@ def _write_settings(settings: dict) -> None:
         # The server can create the first settings file before the GUI runs.
         # A separate one-shot marker cannot be rearmed by a stale settings
         # snapshot. Create it inside the same interprocess transaction.
-        if not os.path.exists(SETTINGS_FILE):
+        if settings_file and not os.path.exists(path):
             try:
                 with desktop_autostart_pending_file().open("xb"):
                     pass
@@ -735,7 +697,7 @@ def _write_settings(settings: dict) -> None:
                 print(f"[CONFIG] login setup marker unavailable: {type(exc).__name__}")
         for delay in (0.02, 0.05, 0.10, None):
             try:
-                os.replace(tmp, SETTINGS_FILE)
+                os.replace(tmp, path)
                 break
             except PermissionError as exc:
                 # Windows can temporarily deny replacement while another process reads.
@@ -750,10 +712,14 @@ def _write_settings(settings: dict) -> None:
             os.unlink(tmp)
         except FileNotFoundError:
             pass
-    # Invalidate the read cache so the very next load_settings() re-reads what
-    # we just wrote. Hard invalidation (not in-place update) keeps the cache
-    # byte-for-byte identical to disk — a populate-from-memory shortcut could
-    # diverge via JSON round-tripping (tuples→lists, int keys→strings).
+
+
+def _write_settings(settings: dict) -> None:
+    global _settings_cache_signature, _settings_cache_data
+    from osia.deepseek import migrate_settings
+
+    _write_profile_object(SETTINGS_FILE, migrate_settings(settings), settings_file=True)
+    # Read the serialized form on the next access, including JSON conversions.
     with _settings_cache_lock:
         _settings_cache_signature = None
         _settings_cache_data = {}
@@ -796,7 +762,8 @@ def migrate_transport_defaults() -> bool:
 
 
 def get_setting(key: str, default=None):
-    return load_settings().get(key, default)
+    snapshot = _settings_snapshot()
+    return copy.deepcopy(snapshot[key]) if key in snapshot else default
 
 
 def set_setting(key: str, value) -> None:
@@ -818,6 +785,35 @@ def set_model_selection(model_id: str, provider_id: str | None) -> None:
         settings["selected_model"] = model_id
         settings["selected_model_provider"] = provider_id
     _notify_setting_changed("selected_model")
+
+
+def update_api_fallback_slot(provider: str, index: int, value: str | None) -> bool:
+    """Edit a single ordered slot atomically. None deletes, index -1 appends."""
+    if not provider or type(index) is not int:
+        return False
+    if value is not None and (not isinstance(value, str) or not value.strip()):
+        return False
+    with settings_transaction():
+        chains = get_setting("api_key_fallbacks", {})
+        if not isinstance(chains, dict):
+            return False
+        chain = chains.get(provider, [])
+        if not isinstance(chain, list):
+            return False
+        if value is not None and index == -1:
+            chain.append(value.strip())
+        elif not 0 <= index < len(chain):
+            return False
+        elif value is None:
+            chain.pop(index)
+        else:
+            chain[index] = value.strip()
+        if chain:
+            chains[provider] = chain
+        else:
+            chains.pop(provider, None)
+        set_setting("api_key_fallbacks", chains)
+        return True
 
 
 def set_skill_enabled_state(name: str, enabled: bool) -> int:
@@ -901,9 +897,27 @@ def rendezvous_key(token: str) -> str:
     return hashlib.sha256(rendezvous_proof(token).encode("utf-8")).hexdigest()
 
 
+def ensure_mobile_token(*, upgrade_legacy: bool = False) -> str:
+    """Create one pairing identity under the same lock for Desktop and server."""
+    with settings_transaction():
+        try:
+            token = Path(MOBILE_TOKEN_FILE).read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            token = ""
+        except (OSError, UnicodeError) as exc:
+            raise ProfileReadError(f"Pairing file unreadable ({type(exc).__name__})") from None
+        if token and not (upgrade_legacy and len(token) == 16):
+            return token
+        return regenerate_mobile_token()
+
+
 def regenerate_mobile_token() -> str:
     """Generate a fresh 20-char mobile token, persist it (0600), and return it."""
-    _ensure_config_dir()
+    with settings_transaction():
+        return _write_new_mobile_token()
+
+
+def _write_new_mobile_token() -> str:
     token = secrets.token_hex(10)  # 20 hex chars
     descriptor, tmp = tempfile.mkstemp(
         prefix=f".{Path(MOBILE_TOKEN_FILE).name}.",
@@ -980,12 +994,9 @@ def ensure_config_files(create_token: bool = True) -> None:
             print("[CONFIG] Activated direct-first transport defaults")
     except Exception as e:
         print(f"[CONFIG] could not migrate transport defaults: {e}")
-    # Mobile pairing token — generate + persist BEFORE the WebSocket server
-    # starts so the server reads the same token the GUI displays. load_mobile_token()
-    # returns "" for both a missing and an empty/whitespace-only token file.
-    if create_token and not load_mobile_token():
+    # Use the same locked creation path as the GUI and WebSocket server.
+    if create_token:
         try:
-            regenerate_mobile_token()
-            print("[CONFIG] Generated new mobile token (saved to disk)")
+            ensure_mobile_token()
         except Exception as e:
-            print(f"[CONFIG] could not generate mobile token: {e}")
+            print(f"[CONFIG] could not prepare pairing: {type(e).__name__}")

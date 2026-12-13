@@ -1017,6 +1017,22 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "zh": "推理",
     },
     # — Provider configuration card —
+    "settings.storage_failed": {
+        "en": "OSIA could not save these changes. Check the local profile and available disk space, then try again.",
+        "fr": "OSIA n’a pas pu enregistrer ces modifications. Vérifiez le profil local et l’espace disque, puis réessayez.",
+        "zh": "OSIA 无法保存这些更改。请检查本地配置和可用磁盘空间后重试。",
+        "ja": "変更を保存できませんでした。ローカル設定とディスクの空き容量を確認して再試行してください。",
+        "de": "OSIA konnte die Änderungen nicht speichern. Prüfen Sie das lokale Profil und den freien Speicherplatz und versuchen Sie es erneut.",
+        "es": "OSIA no pudo guardar los cambios. Revisa el perfil local y el espacio en disco e inténtalo de nuevo.",
+    },
+    "api_keys.conflict": {
+        "en": "These keys changed on another screen. Close this editor and reopen it to see the current list.",
+        "fr": "Ces clés ont changé sur un autre écran. Fermez puis rouvrez cet éditeur pour retrouver la liste à jour.",
+        "zh": "密钥已在另一台设备上更改。请关闭并重新打开编辑器以查看最新列表。",
+        "ja": "別の画面でキーが変更されました。編集画面を開き直すと最新の一覧が表示されます。",
+        "de": "Die Schlüssel wurden auf einem anderen Gerät geändert. Öffnen Sie den Editor erneut, um die aktuelle Liste zu sehen.",
+        "es": "Las claves cambiaron en otro dispositivo. Cierra el editor y vuelve a abrirlo para ver la lista actual.",
+    },
     "provider.key_placeholder": {
         "en": "{name} API key",
         "fr": "Clé API {name}",

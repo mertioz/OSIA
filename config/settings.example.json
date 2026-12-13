@@ -5,6 +5,7 @@
   "autonomous_model_provider": null,
   "chatgpt_account_feature_enabled": true,
   "chatgpt_account_model": null,
+  "anthropic_workspace_id": "",
   "tts_provider": "local",
   "tts_voice": null,
   "desktop_speech_enabled": false,
@@ -60,6 +61,7 @@
     "stun:stun.cloudflare.com:3478"
   ],
   "skills_enabled": {},
+  "skills_state_revision": 0,
   "mcp_servers": [],
   "island_shape": "capsule",
   "island_dock_side": "right",

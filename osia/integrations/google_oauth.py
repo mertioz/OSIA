@@ -23,10 +23,10 @@ from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from osia.config import (
+    edit_oauth_entry,
     get_oauth_client,
     get_oauth_token,
     set_oauth_client,
-    set_oauth_token,
 )
 
 
@@ -992,18 +992,15 @@ def _parse_token_response(response: Any) -> dict:
 def _store_token(
     integration_key: str, token: dict, client: GoogleOAuthClient | None = None
 ) -> dict:
-    blob = get_oauth_token(integration_key)
-    if not isinstance(blob, dict):
-        blob = {}
-    blob["token"] = dict(token)
-    expires_in = token.get("expires_in")
-    if isinstance(expires_in, (int, float)):
-        blob["expires_at"] = time.time() + float(expires_in)
-    else:
-        blob.pop("expires_at", None)
-    if client is not None:
-        blob["client"] = client.as_dict()
-    set_oauth_token(integration_key, blob)
+    with edit_oauth_entry(integration_key) as blob:
+        blob["token"] = dict(token)
+        expires_in = token.get("expires_in")
+        if isinstance(expires_in, (int, float)):
+            blob["expires_at"] = time.time() + float(expires_in)
+        else:
+            blob.pop("expires_at", None)
+        if client is not None:
+            blob["client"] = client.as_dict()
     return blob
 
 

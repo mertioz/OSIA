@@ -64,10 +64,10 @@ from osia.models import (
     provider_for_model_cached, refresh_local_models_async,
 )
 from osia.config import (
-    load_api_keys, save_api_keys, load_settings, set_setting, set_api_key,
+    load_api_keys, load_settings, set_setting, set_api_key,
     get_api_key, load_mobile_token, regenerate_mobile_token,
     get_setting, get_mcp_token, set_mcp_token, delete_mcp_token,
-    delete_mcp_oauth, get_mcp_oauth, set_mcp_oauth,
+    delete_mcp_oauth, get_mcp_oauth, edit_oauth_entry,
     get_oauth_client, set_oauth_client,
     get_reasoning_settings, set_model_reasoning_option, settings_transaction,
 )
@@ -4551,6 +4551,11 @@ class _ProviderCard(QFrame):
         key_row.addWidget(self._key_input, 1)
         key_row.addWidget(self._save_btn)
         layout.addLayout(key_row)
+        self._storage_error = QLabel(i18n.t("settings.storage_failed"))
+        self._storage_error.setObjectName("settingsError")
+        self._storage_error.setWordWrap(True)
+        self._storage_error.hide()
+        layout.addWidget(self._storage_error)
 
         self._workspace_input = None
         self._grok_api_note = None
@@ -4593,6 +4598,7 @@ class _ProviderCard(QFrame):
             self._claude_api_note.setText(i18n.t("claude_api.billing"))
         if self._grok_api_note is not None:
             self._grok_api_note.setText(i18n.t("grok_api.account_notice"))
+        self._storage_error.setText(i18n.t("settings.storage_failed"))
         # Don't clobber the transient "Saved ✓" flash.
         if not self._save_btn.property("saved"):
             self._save_btn.setText(i18n.t("provider.save"))
@@ -4615,12 +4621,21 @@ class _ProviderCard(QFrame):
 
     def _on_save(self) -> None:
         key = self.current_key()
-        if self._workspace_input is not None:
-            set_setting("anthropic_workspace_id", self._workspace_input.text().strip())
-        if key:
-            set_api_key(self._provider, key)
-        else:
-            set_api_key(self._provider, "")
+        try:
+            with settings_transaction():
+                if self._workspace_input is not None:
+                    # Check the credential store before changing the workspace.
+                    load_api_keys()
+                    set_setting("anthropic_workspace_id", self._workspace_input.text().strip())
+                set_api_key(self._provider, key)
+        except (OSError, ValueError):
+            self._save_btn.setProperty("saved", False)
+            self._save_btn.setText(i18n.t("provider.save"))
+            self._save_btn.style().unpolish(self._save_btn)
+            self._save_btn.style().polish(self._save_btn)
+            self._storage_error.show()
+            return
+        self._storage_error.hide()
         self._flash_saved()
         self.saved.emit(self._provider)
 
@@ -5022,7 +5037,9 @@ class _ApiKeyFallbackDialog(_PopoverDialog):
         super().__init__(parent, anchor=anchor)
         self.setObjectName("apiKeyDialog")
         self._provider = provider
-        self._keys = [str(k) for k in keys] if keys else [""]
+        self._saved_keys = list(keys or [])
+        self._keys = [str(k) for k in keys] if keys else [get_api_key(provider) or ""]
+        self._initial_keys = [k.strip() for k in self._keys if k.strip()]
 
         lay = self._card_layout
         title = QLabel(i18n.t("api_keys.dialog_title", name=provider_name))
@@ -5045,10 +5062,21 @@ class _ApiKeyFallbackDialog(_PopoverDialog):
         add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         add_btn.clicked.connect(self._on_add)
         lay.addWidget(add_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        self._save_error = QLabel()
+        self._save_error.setObjectName("settingsError")
+        self._save_error.setTextFormat(Qt.TextFormat.PlainText)
+        self._save_error.setWordWrap(True)
+        self._save_error.setMaximumWidth(360)
+        self._save_error.hide()
+        lay.addWidget(self._save_error)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch()
-        close_btn = QPushButton(i18n.t("settings.close"))
+        cancel = QPushButton(i18n.t("settings.close_cancel"))
+        cancel.setObjectName("ghostBtn")
+        cancel.clicked.connect(self.reject)
+        btn_row.addWidget(cancel)
+        close_btn = QPushButton(i18n.t("provider.save"))
         close_btn.setObjectName("primaryBtn")
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.clicked.connect(self.accept)
@@ -5107,19 +5135,30 @@ class _ApiKeyFallbackDialog(_PopoverDialog):
             self._keys.pop(index)
             self._render_rows()
 
-    def _persist(self) -> None:
+    def _persist(self) -> bool:
         cleaned = [k.strip() for k in self._keys if k and k.strip()]
-        settings = load_settings()
-        fallbacks = dict(settings.get("api_key_fallbacks", {}) or {})
-        if cleaned:
-            fallbacks[self._provider] = cleaned
-        else:
-            fallbacks.pop(self._provider, None)
-        set_setting("api_key_fallbacks", fallbacks)
+        if cleaned == self._initial_keys:
+            return True
+        with settings_transaction():
+            fallbacks = dict(get_setting("api_key_fallbacks", {}) or {})
+            if fallbacks.get(self._provider, []) != self._saved_keys:
+                self._save_error.setText(i18n.t("api_keys.conflict"))
+                self._save_error.show()
+                return False
+            if cleaned:
+                fallbacks[self._provider] = cleaned
+            else:
+                fallbacks.pop(self._provider, None)
+            set_setting("api_key_fallbacks", fallbacks)
+        return True
 
     def accept(self):
-        self._persist()
-        super().accept()
+        try:
+            if self._persist():
+                super().accept()
+        except (OSError, ValueError):
+            self._save_error.setText(i18n.t("settings.storage_failed"))
+            self._save_error.show()
 
 
 class _CronConversationDialog(_PopoverDialog):
@@ -7065,7 +7104,7 @@ class _SettingsPanel(QWidget):
         self._cron_add_btn.clicked.connect(self._on_cron_add)
         l.addWidget(self._cron_add_btn, 0, Qt.AlignmentFlag.AlignLeft)
         self._cron_error = QLabel("")
-        self._cron_error.setObjectName("cronError")
+        self._cron_error.setObjectName("settingsError")
         self._cron_error.setTextFormat(Qt.TextFormat.PlainText)
         self._cron_error.setWordWrap(True)
         self._cron_error.hide()
@@ -9413,12 +9452,12 @@ class _SettingsPanel(QWidget):
             return
         try:
             self._save_gmail_rest_client_from_fields()
-        except ValueError:
+        except (ValueError, OSError) as exc:
             self._apply_gmail_rest_status({
                 "status": "failed",
                 "connected": False,
                 "emailAddress": None,
-                "error": i18n.t("mcp.gmail_client_required"),
+                "error": i18n.t("settings.storage_failed" if isinstance(exc, OSError) else "mcp.gmail_client_required"),
             })
             return
         self._gmail_rest_oauth_busy = True
@@ -9481,12 +9520,12 @@ class _SettingsPanel(QWidget):
             return
         try:
             self._save_gmail_rest_client_from_fields()
-        except ValueError:
+        except (ValueError, OSError) as exc:
             self._apply_gmail_rest_status({
                 "status": "failed",
                 "connected": False,
                 "emailAddress": None,
-                "error": i18n.t("mcp.gmail_client_required"),
+                "error": i18n.t("settings.storage_failed" if isinstance(exc, OSError) else "mcp.gmail_client_required"),
             })
             return
         self._gmail_rest_oauth_busy = True
@@ -9575,36 +9614,31 @@ class _SettingsPanel(QWidget):
         if connect_cfg is None:
             return
         sid = entry["id"]
-        self._mcp_upsert_server(persist_cfg)
-        # The token field is AUTHORITATIVE: write it unconditionally so blanking
-        # the field and reconnecting actually CLEARS the stored secret (empty
-        # string clears it via set_mcp_token). Only for connectable token cards
-        # (which is where the field is rendered).
-        if entry.get("auth_type") == "token" and sid in self._mcp_token_inputs:
-            set_mcp_token(sid, token)
-        # WOR-100: persist the user's non-DCR OAuth client_id into the gitignored
-        # oauth_tokens.json (under the per-server ``static_client`` blob) — NEVER
-        # mcp_servers. Authoritative from the field (re-entering changes it). The
-        # connect gate (manager.connect) reads it, and build_oauth_provider re-seeds
-        # the SDK ``client`` blob from it so DCR is skipped. Only touches
-        # ``static_client``; the SDK ``token``/``client`` sub-blobs are preserved.
-        if entry.get("oauth_no_dcr") and sid in self._mcp_client_id_inputs:
-            blob = get_mcp_oauth(sid)
-            if not isinstance(blob, dict):
-                blob = {}
-            sc = blob.get("static_client")
-            sc = dict(sc) if isinstance(sc, dict) else {}
-            sc["client_id"] = client_id
-            # WOR-100 Phase 2: the client_secret rides the SAME gitignored
-            # static_client blob (never mcp_servers). AUTHORITATIVE from the masked
-            # field — a non-empty value is stored; blanking it CLEARS the stored
-            # secret (a public-PKCE ``none`` client keeps none).
-            if client_secret:
-                sc["client_secret"] = client_secret
-            else:
-                sc.pop("client_secret", None)
-            blob["static_client"] = sc
-            set_mcp_oauth(sid, blob)
+        try:
+            with settings_transaction():
+                # Keep credentials private. A failed credential write must
+                # never turn on a new connector with an old or missing key.
+                if entry.get("auth_type") == "token" and sid in self._mcp_token_inputs:
+                    set_mcp_token(sid, token)
+                if entry.get("oauth_no_dcr") and sid in self._mcp_client_id_inputs:
+                    with edit_oauth_entry(sid) as blob:
+                        current = blob.get("static_client")
+                        sc = dict(current) if isinstance(current, dict) else {}
+                        sc["client_id"] = client_id
+                        if client_secret:
+                            sc["client_secret"] = client_secret
+                        else:
+                            sc.pop("client_secret", None)
+                        blob["static_client"] = sc
+                self._mcp_upsert_server(persist_cfg)
+        except (OSError, ValueError):
+            pill = self._mcp_pills.get(sid)
+            if pill is not None:
+                self._set_mcp_pill(pill, "failed")
+                pill.setToolTip(i18n.t("settings.storage_failed"))
+            return
+        if sid in self._mcp_pills:
+            self._mcp_pills[sid].setToolTip("")
         # Optimistic, immediate feedback; the timer settles it on the real status
         # (~60 ticks ≈ 72s cap, comfortably past the manager's ~45s connect
         # timeout, after which status resolves to connected/failed).
@@ -9906,7 +9940,7 @@ class _SettingsPanel(QWidget):
 
     def _apikeys_provider_chain(self, provider: str) -> list:
         """The saved api_key_fallbacks list for a provider (blanks dropped)."""
-        fallbacks = load_settings().get("api_key_fallbacks", {}) or {}
+        fallbacks = get_setting("api_key_fallbacks", {}) or {}
         return [k for k in (fallbacks.get(provider) or [])
                 if isinstance(k, str) and k.strip()]
 
@@ -9942,15 +9976,10 @@ class _SettingsPanel(QWidget):
             return
         name = PROVIDERS.get(provider, {}).get("name", provider)
         keys = self._apikeys_provider_chain(provider)
-        if not keys:
-            # Convenience: seed key1 with the provider's existing saved key so
-            # the primary starts in sync with the AI Providers section.
-            primary = get_api_key(provider)
-            keys = [primary] if primary else [""]
         dlg = _ApiKeyFallbackDialog(self, provider, name, keys,
                                     anchor=self._apikeys_combo)
         dlg.exec()
-        # The dialog persisted on close; refresh the per-provider key counts and
+        # Refresh the per-provider key counts after a save or cancellation and
         # reset the combo to its neutral placeholder.
         self._refresh_apikeys_providers()
 
@@ -13990,7 +14019,7 @@ class MainPopup(QWidget):
                 background: rgba(196, 181, 245, 0.14);
                 border-color: rgba(196, 181, 245, 0.55);
             }
-            QLabel#cronError { color: #e0a3a3; font-size: 12px; }
+            QLabel#settingsError { color: #e0a3a3; font-size: 12px; }
             QLabel#cronStatus { font-size: 12px; color: #9d9aad; }
             QLabel#cronStatus[tone="active"] { color: #c4b5f5; }
             QLabel#cronStatus[tone="success"] { color: #6fcf97; }

@@ -40,7 +40,7 @@ import webbrowser
 from typing import Any, Optional
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
-from osia.config import get_mcp_oauth, set_mcp_oauth
+from osia.config import edit_oauth_entry, get_mcp_oauth, set_mcp_oauth, settings_transaction
 from osia.oauth_relay import OAUTH_RELAY_REDIRECT_URI
 
 
@@ -119,10 +119,8 @@ class OsiaTokenStorage:
     refresh_token grant on the 401 path). This is a pure-SDK limitation, not
     fixable from the TokenStorage layer.
 
-    Within a single ``OAuthClientProvider`` these calls are serialized by the
-    SDK's ``context.lock`` (see ``async_auth_flow``), so the read-modify-write of
-    the per-server blob below never races token vs. client_info; the store file
-    itself is guarded by ``osia.config._oauth_lock`` across servers/threads.
+    Profile transactions protect the whole read-modify-write operation across
+    Desktop and server. Disk and lock waits run outside the connector loop.
     """
 
     def __init__(self, server_id: str) -> None:
@@ -140,20 +138,18 @@ class OsiaTokenStorage:
             return None
 
     async def set_tokens(self, tokens: Any) -> None:
-        blob = get_mcp_oauth(self._sid)
-        if not isinstance(blob, dict):
-            blob = {}
         data = tokens.model_dump(mode="json", exclude_none=True)
-        blob["token"] = data
-        # Bookkeeping only: an absolute expiry for our own inspection. The SDK
-        # reconstructs validity from the token's own ``expires_in`` at runtime —
-        # this field is never read back by the flow.
-        exp = data.get("expires_in")
-        if isinstance(exp, (int, float)):
-            blob["expires_at"] = time.time() + int(exp)
-        else:
-            blob.pop("expires_at", None)
-        set_mcp_oauth(self._sid, blob)
+
+        def persist() -> None:
+            with edit_oauth_entry(self._sid) as blob:
+                blob["token"] = data
+                exp = data.get("expires_in")
+                if isinstance(exp, (int, float)):
+                    blob["expires_at"] = time.time() + int(exp)
+                else:
+                    blob.pop("expires_at", None)
+
+        await asyncio.to_thread(persist)
 
     async def get_client_info(self) -> Any:
         from mcp.shared.auth import OAuthClientInformationFull
@@ -167,11 +163,13 @@ class OsiaTokenStorage:
             return None
 
     async def set_client_info(self, client_info: Any) -> None:
-        blob = get_mcp_oauth(self._sid)
-        if not isinstance(blob, dict):
-            blob = {}
-        blob["client"] = client_info.model_dump(mode="json", exclude_none=True)
-        set_mcp_oauth(self._sid, blob)
+        client = client_info.model_dump(mode="json", exclude_none=True)
+
+        def persist() -> None:
+            with edit_oauth_entry(self._sid) as blob:
+                blob["client"] = client
+
+        await asyncio.to_thread(persist)
 
 
 # ---------------------------------------------------------------------------
@@ -750,18 +748,17 @@ def prepare_dcr_registration_for_redirect(
     uri = str(redirect_uri or "").strip()
     if not sid or uri != OAUTH_RELAY_REDIRECT_URI:
         return "dcr_reconnect_required"
-    blob = get_mcp_oauth(sid)
-    if not isinstance(blob, dict):
-        return "registration_missing"
-    client = blob.get("client")
-    if not isinstance(client, dict):
-        return "registration_missing"
-    redirects = client.get("redirect_uris")
-    if isinstance(redirects, list) and uri in redirects:
-        return "registration_reused"
-    updated = dict(blob)
-    updated.pop("client", None)
-    set_mcp_oauth(sid, updated)
+    with settings_transaction():
+        blob = get_mcp_oauth(sid)
+        client = blob.get("client") if isinstance(blob, dict) else None
+        if not isinstance(client, dict):
+            return "registration_missing"
+        redirects = client.get("redirect_uris")
+        if isinstance(redirects, list) and uri in redirects:
+            return "registration_reused"
+        updated = dict(blob)
+        updated.pop("client", None)
+        set_mcp_oauth(sid, updated)
     return "registration_invalidated"
 
 
@@ -790,9 +787,6 @@ def _seed_static_client_info(
     cid = str(static_client.get("client_id") or "").strip()
     if not cid:
         return
-    blob = get_mcp_oauth(server_id)
-    if not isinstance(blob, dict):
-        blob = {}
     ci = {
         "client_id": cid,
         "redirect_uris": [str(u) for u in redirect_uris],
@@ -807,8 +801,8 @@ def _seed_static_client_info(
         ci["client_secret"] = sec
     if scope:
         ci["scope"] = scope
-    blob["client"] = ci
-    set_mcp_oauth(server_id, blob)
+    with edit_oauth_entry(server_id) as blob:
+        blob["client"] = ci
 
 
 # WOR-100: Google reuses a prior consent grant ("OSIA already has access") and

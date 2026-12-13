@@ -1217,17 +1217,12 @@ def _ensure_mobile_server_windows() -> None:
     # Persist the mobile pairing token to disk BEFORE launching the server, so
     # the detached server process reads an existing token instead of generating
     # a fresh one on first run (WOR-11 Windows: on a clean start the token must
-    # survive restarts AND match the one the server uses). load_mobile_token()
-    # returns "" when no token file exists yet; regenerate_mobile_token() then
-    # creates one and writes config/mobile_token.txt. Idempotent (a no-op load
-    # once the file exists) and best-effort â€” it must never block server startup.
+    # survive restarts AND match the one the server uses).
     try:
-        from osia.config import load_mobile_token, regenerate_mobile_token
-        if not load_mobile_token():
-            regenerate_mobile_token()
-            print("[OSIA] mobile token generated and saved (Windows).")
+        from osia.config import ensure_mobile_token
+        ensure_mobile_token()
     except Exception as e:
-        print(f"[OSIA] mobile token ensure skipped: {e}")
+        print(f"[OSIA] mobile token ensure skipped: {type(e).__name__}")
     try:
         from osia.utils.systemd_manager import ensure_service_running
         if ensure_service_running("osia-server.service"):

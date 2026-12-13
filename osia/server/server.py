@@ -111,7 +111,7 @@ from osia.attachments import (
     cleanup_orphan_batches,
 )
 from osia.chat_screenshots import message_screenshots, normalize_screenshots, screenshot_preview
-from osia.config import CONFIG_DIR as _CONFIG_DIR, regenerate_mobile_token
+from osia.config import CONFIG_DIR as _CONFIG_DIR, ensure_mobile_token
 from osia.document_progress import document_progress_scope
 from osia.runtime import (
     application_dir as _runtime_application_dir,
@@ -308,34 +308,8 @@ def _sanitize_upload_filename(filename: str) -> str:
 # Token management
 # ---------------------------------------------------------------------------
 def load_or_create_token() -> str:
-    """Read the mobile token from disk, or generate + persist a new one.
-
-    Creation of a *brand-new* token is delegated to
-    ``osia.config.regenerate_mobile_token`` so that module is the SINGLE source
-    of truth for token generation: a fresh install gets the same 20-char token
-    (``secrets.token_hex(10)``) whoever creates it first — this server,
-    ``config.ensure_config_files`` (bootstrap), or the GUI regenerate button.
-    WOR-64 key derivation relies on that exact on-disk length. Existing tokens
-    are read/compared unchanged; only the no-file creation path is affected.
-    """
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    if TOKEN_FILE.exists():
-        token = TOKEN_FILE.read_text().strip()
-        if token:
-            # Silently upgrade legacy 16-char tokens to 20 chars.
-            if len(token) == 16:
-                token = secrets.token_hex(10)  # 20 hex chars
-                TOKEN_FILE.write_text(token)
-                if sys.platform != "win32":
-                    TOKEN_FILE.chmod(0o600)
-                else:
-                    print("[OSIA Server] ACL hardening (0o600) not applied on Windows")
-            return token
-    # Fresh box, no token file yet: delegate to config.regenerate_mobile_token
-    # (the single source of truth, 20-char token_hex(10)) instead of generating a
-    # divergent 64-char token here. It writes the same CONFIG_DIR/mobile_token.txt
-    # this function reads, with identical 0600 hardening, and returns the token.
-    return regenerate_mobile_token()
+    """Share first-run creation with Desktop and retain the server's 16-char migration."""
+    return ensure_mobile_token(upgrade_legacy=True)
 
 
 MOBILE_TOKEN = load_or_create_token()
@@ -9437,30 +9411,21 @@ async def websocket_endpoint(ws: WebSocket):
             # is immediately usable by the agent/TTS). set_setting writes a
             # single whitelisted key into config/settings.json.
             if msg_type == "set_api_key":
-                provider = (msg.get("provider") or "").strip().lower()
-                key = (msg.get("key") or "").strip()
-                if not provider:
+                provider = msg.get("provider")
+                provider = provider.strip().lower() if isinstance(provider, str) else ""
+                if not provider or not isinstance(msg.get("key"), str):
                     await out.send_json({"type": "status", "status": "error"})
                     continue
+                key = msg["key"].strip()
                 try:
                     from osia.config import set_api_key
-                    set_api_key(provider, key)
-                    if key:
-                        print(
-                            f"[OSIA Server] set_api_key provider={provider!r} "
-                            f"(set, len={len(key)})"
-                        )
-                    else:
-                        print(
-                            f"[OSIA Server] set_api_key provider={provider!r} "
-                            f"(empty -> deleted)"
-                        )
+                    await asyncio.to_thread(set_api_key, provider, key)
                     # Reused agents must re-read this provider's key next turn.
                     _invalidate_cached_models(provider)
                     await out.send_json({"type": "status", "status": "done"})
                     _request_remote_catalogue_refresh()
                 except Exception as e:
-                    print(f"[OSIA Server] set_api_key({provider!r}) failed: {e}")
+                    print(f"[OSIA Server] could not save provider key: {type(e).__name__}")
                     await out.send_json({"type": "status", "status": "error"})
                 continue
 
@@ -9468,121 +9433,42 @@ async def websocket_endpoint(ws: WebSocket):
             # key store (config/api_keys.json) — it does NOT leave behind an empty
             # string, so get_api_key()/load_api_keys() report the provider as unset.
             if msg_type == "delete_api_key":
-                provider = (msg.get("provider") or "").strip().lower()
+                provider = msg.get("provider")
+                provider = provider.strip().lower() if isinstance(provider, str) else ""
                 if not provider:
                     await out.send_json({"type": "status", "status": "error"})
                     continue
                 try:
-                    from osia.config import load_api_keys, set_api_key
-                    keys = load_api_keys()
-                    existed = provider in keys
-                    set_api_key(provider, "")
-                    print(
-                        f"[OSIA Server] delete_api_key provider={provider!r} "
-                        f"({'removed' if existed else 'absent'})"
-                    )
+                    from osia.config import set_api_key
+                    await asyncio.to_thread(set_api_key, provider, "")
                     # Reused agents must re-read this provider's key next turn.
                     _invalidate_cached_models(provider)
                     await out.send_json({"type": "status", "status": "done"})
                     _request_remote_catalogue_refresh()
                 except Exception as e:
-                    print(f"[OSIA Server] delete_api_key({provider!r}) failed: {e}")
+                    print(f"[OSIA Server] could not remove provider key: {type(e).__name__}")
                     await out.send_json({"type": "status", "status": "error"})
                 continue
 
-            # --- API fallback keys (mobile fallback-keys editor, WOR-29) ---
-            # Each provider keeps an ORDERED list of backup keys under
-            # settings.json:api_key_fallbacks[provider]; the agent rotates through
-            # them when the primary key is rate-limited/exhausted. These two
-            # handlers mirror the desktop GUI editor (main_popup._persist): set
-            # replaces one slot (or appends), delete removes one slot.
-            #
-            # set_api_fallback_key sets/replaces the fallback key at ``index`` for
-            # the provider; index == -1 appends a new key. An out-of-range index
-            # (the client's view is stale) is rejected so we never punch holes in
-            # the ordered list.
-            if msg_type == "set_api_fallback_key":
-                provider = (msg.get("provider") or "").strip().lower()
-                index = msg.get("index")
-                key = (msg.get("key") or "").strip()
-                # bool is an int subclass: reject JSON true/false explicitly so it
-                # can't slip through as index 1/0 and clobber the wrong slot.
-                if (not provider or isinstance(index, bool)
-                        or not isinstance(index, int) or not key):
-                    await out.send_json({"type": "status", "status": "error"})
-                    continue
-                try:
-                    from osia.config import get_setting, set_setting
-                    fallbacks = dict(get_setting("api_key_fallbacks", {}) or {})
-                    chain = list(fallbacks.get(provider) or [])
-                    if index == -1:
-                        chain.append(key)
-                    elif 0 <= index < len(chain):
-                        chain[index] = key
-                    else:
-                        print(
-                            f"[OSIA Server] set_api_fallback_key provider={provider!r} "
-                            f"rejected out-of-range index={index} (len={len(chain)})"
-                        )
-                        await out.send_json({"type": "status", "status": "error"})
-                        continue
-                    fallbacks[provider] = chain
-                    set_setting("api_key_fallbacks", fallbacks)
-                    print(
-                        f"[OSIA Server] set_api_fallback_key provider={provider!r} "
-                        f"index={index} ({len(chain)} keys, len={len(key)})"
-                    )
-                    # Reused agents must re-read this provider's key chain next turn.
-                    _invalidate_cached_models(provider)
-                    await out.send_json({"type": "status", "status": "done"})
-                except Exception as e:
-                    print(
-                        f"[OSIA Server] set_api_fallback_key({provider!r}) failed: {e}"
-                    )
-                    await out.send_json({"type": "status", "status": "error"})
-                continue
+            if msg_type in {"set_api_fallback_key", "delete_api_fallback_key"}:
+                from osia.config import update_api_fallback_slot
 
-            # delete_api_fallback_key removes the fallback key at ``index`` for the
-            # provider. When the last key for a provider is removed the provider
-            # entry is dropped entirely (same as the desktop GUI _persist), so the
-            # dict never carries empty lists. Out-of-range index is rejected.
-            if msg_type == "delete_api_fallback_key":
-                provider = (msg.get("provider") or "").strip().lower()
-                index = msg.get("index")
-                # bool is an int subclass: reject JSON true/false explicitly so it
-                # can't slip through as index 1/0 and delete the wrong slot.
-                if not provider or isinstance(index, bool) or not isinstance(index, int):
+                provider = msg.get("provider")
+                provider = provider.strip().lower() if isinstance(provider, str) else ""
+                value = msg.get("key") if msg_type == "set_api_fallback_key" else None
+                if msg_type == "set_api_fallback_key" and not isinstance(value, str):
                     await out.send_json({"type": "status", "status": "error"})
                     continue
                 try:
-                    from osia.config import get_setting, set_setting
-                    fallbacks = dict(get_setting("api_key_fallbacks", {}) or {})
-                    chain = list(fallbacks.get(provider) or [])
-                    if not (0 <= index < len(chain)):
-                        print(
-                            f"[OSIA Server] delete_api_fallback_key provider={provider!r} "
-                            f"rejected out-of-range index={index} (len={len(chain)})"
-                        )
-                        await out.send_json({"type": "status", "status": "error"})
-                        continue
-                    chain.pop(index)
-                    if chain:
-                        fallbacks[provider] = chain
-                    else:
-                        fallbacks.pop(provider, None)
-                    set_setting("api_key_fallbacks", fallbacks)
-                    print(
-                        f"[OSIA Server] delete_api_fallback_key provider={provider!r} "
-                        f"index={index} ({len(chain)} keys left)"
+                    saved = await asyncio.to_thread(
+                        update_api_fallback_slot, provider, msg.get("index"), value,
                     )
-                    # Reused agents must re-read this provider's key chain next turn.
+                except (OSError, ValueError) as exc:
+                    print(f"[OSIA Server] fallback slot write failed: {type(exc).__name__}")
+                    saved = False
+                if saved:
                     _invalidate_cached_models(provider)
-                    await out.send_json({"type": "status", "status": "done"})
-                except Exception as e:
-                    print(
-                        f"[OSIA Server] delete_api_fallback_key({provider!r}) failed: {e}"
-                    )
-                    await out.send_json({"type": "status", "status": "error"})
+                await out.send_json({"type": "status", "status": "done" if saved else "error"})
                 continue
 
             if msg_type == "set_setting":
@@ -10254,7 +10140,7 @@ async def websocket_endpoint(ws: WebSocket):
                             pass
                         try:
                             from osia.config import (
-                                get_mcp_oauth, set_mcp_oauth, delete_mcp_oauth,
+                                edit_oauth_entry, delete_mcp_oauth,
                             )
                             if forget:
                                 # Switch account: drop the whole blob (token + DCR
@@ -10262,11 +10148,9 @@ async def websocket_endpoint(ws: WebSocket):
                                 delete_mcp_oauth(sid)
                             else:
                                 # Sign out: drop only the token, keep the DCR client.
-                                blob = get_mcp_oauth(sid)
-                                if isinstance(blob, dict) and blob:
+                                with edit_oauth_entry(sid) as blob:
                                     blob.pop("token", None)
                                     blob.pop("expires_at", None)
-                                    set_mcp_oauth(sid, blob)
                         except Exception:
                             pass
                     # WOR-44 Phase 2 (direction B): persist enabled=False so the
