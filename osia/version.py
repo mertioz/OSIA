@@ -12,9 +12,9 @@ import sys
 from pathlib import Path
 
 
-PRODUCT_VERSION = "0.9.348"
+PRODUCT_VERSION = "0.9.464"
 VERSION = PRODUCT_VERSION
-RELEASE_SEQUENCE = 2026121401
+RELEASE_SEQUENCE = 2026121402
 FIRST_RELEASE_SEQUENCE = 2026102001
 
 # Display aliases only. Original identifiers remain the artifact/diagnostic keys.

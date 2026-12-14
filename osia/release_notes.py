@@ -63,6 +63,21 @@ class ReleaseEntry:
 
 _RELEASES = (
     ReleaseEntry(
+        version="0.9.464", released_on="2026-12-14", public=True,
+        changes_en=(
+            "Search saved memories faster. Edits on your PC and phone now check for changes made on the other device before saving.",
+            "Large conversation lists open faster. If a project cannot be read, your previous list stays visible while you retry.",
+            "OSIA checks files again before using them in Chat. Large attachments transfer faster over a local connection with OSIA Mobile 0.9.61.",
+            "If the PC cannot accept a message, the paired phone keeps the draft and attachments available to retry.",
+        ),
+        changes_fr=(
+            "La recherche dans les souvenirs est plus rapide. Avant d’enregistrer, le PC et le téléphone vérifient si l’autre appareil a modifié le souvenir.",
+            "Les longues listes de conversations s’ouvrent plus vite. En cas d’erreur de lecture d’un projet, la liste précédente reste visible.",
+            "OSIA vérifie à nouveau les fichiers avant de les utiliser dans Chat. Les pièces jointes volumineuses se transfèrent plus vite en réseau local avec OSIA Mobile 0.9.61.",
+            "Si le PC ne peut pas accepter un message, le téléphone associé conserve le brouillon et les pièces jointes pour un nouvel envoi.",
+        ),
+    ),
+    ReleaseEntry(
         version="0.9.348", released_on="2026-12-14", public=True,
         changes_en=(
             "New OpenAI models can appear as soon as your account lists them and their capabilities are verified. Search the OpenAI picker by name or ID.",
