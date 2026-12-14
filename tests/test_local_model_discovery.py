@@ -162,3 +162,86 @@ def test_lmstudio_offline_index_checks_files_and_merges_legacy_api_alias(monkeyp
     _server(monkeypatch, {root + "/models": {"data": [{"id": "fixture"}]}})
     live = discovery.query_lmstudio_models(root)
     assert [(m["id"], m["label"], m["available"]) for m in live] == [("fixture", "Fixture Chat", True)]
+
+
+def test_ollama_manifest_facts_cached_but_active_context_is_live(monkeypatch):
+    root = "http://127.0.0.1:11435"
+    tags = [{"model": "small:q4", "digest": "one"}, {"model": "vectors", "digest": "two"},
+            {"model": "remote", "digest": "three", "remote_host": "cloud.invalid"}]
+    loaded = {"name": "small:q4", "digest": "one", "context_length": 8192}
+    _server(monkeypatch, {root + "/api/tags": {"models": tags}, root + "/api/ps": {"models": [loaded]}})
+    calls = []
+
+    def post(session, url, **kwargs):
+        assert url == root + "/api/show" and not session.trust_env
+        assert kwargs["allow_redirects"] is False
+        assert list(kwargs["json"]) == ["model"]
+        mid = kwargs["json"]["model"]
+        calls.append(mid)
+        return SimpleNamespace(status_code=200, json=lambda: {
+            "capabilities": ["embedding"] if mid == "vectors" else ["completion", "tools", "vision"],
+            "system": "private-metadata", "template": "private-metadata",
+            "parameters": "temperature 0.1\nnum_ctx 4096",
+            "model_info": {"general.architecture": "sample", "sample.context_length": 65536},
+        })
+
+    monkeypatch.setattr(discovery.requests.Session, "post", post)
+    discovery._ollama_show.cache_clear()
+    found = discovery.query_ollama_models(root + "/v1")
+    assert len(found) == 1 and found[0]["id"] == "small:q4"
+    assert found[0]["vision"] and found[0]["tool_calls"] and found[0]["context_window"] == 8192
+    phone = _mobile_model(build_model_inventory(found, set())[0])
+    assert phone["capabilities"]["context_window"] == 8192
+    assert "private-metadata" not in json.dumps([phone, found])
+    loaded["context_length"] = 16384
+    assert discovery.query_ollama_models(root)[0]["context_window"] == 16384
+    assert sorted(calls) == ["small:q4", "vectors"]
+    tags[0]["digest"] = "new"
+    assert discovery.query_ollama_models(root)[0]["context_window"] == 4096
+    assert calls.count("small:q4") == 2
+    discovery._ollama_show.cache_clear()
+
+
+@pytest.mark.parametrize("provider", ["ollama", "lmstudio"])
+def test_llama_cpp_runtime_context_and_exact_adapter_capabilities(monkeypatch, tmp_path, provider):
+    monkeypatch.setenv("LMSTUDIO_HOME", str(tmp_path))
+    root = "http://127.0.0.1:18080"
+    rows = [
+        {"id": "local", "owned_by": "llamacpp", "meta": {"n_ctx": 4096, "n_ctx_train": 131072}},
+        {"id": "other", "owned_by": "llamacpp", "meta": {"n_ctx": 8192}},
+        {"id": "vectors", "architecture": {"output_modalities": ["embeddings"]}},
+        {"id": "rerank", "type": "reranker"},
+    ]
+    _server(monkeypatch, {
+        root + "/v1/models": {"data": rows},
+        root + "/props": {
+            "model_alias": "local", "modalities": {"vision": True},
+            "default_generation_settings": {"n_ctx": 16384},
+            "chat_template_caps": {"supports_tools": True, "supports_tool_calls": True},
+            "chat_template": "private-template", "model_path": "private-path",
+        },
+    })
+    read = discovery.query_ollama_models if provider == "ollama" else discovery.query_lmstudio_models
+    result = read(root + "/v1")
+    assert [row["id"] for row in result] == ["local", "other"]
+    assert [row["context_window"] for row in result] == [16384, 8192]
+    assert result[0]["tool_calls"] and result[0]["vision"]
+    assert "vision" not in result[1] and "tool_calls" not in result[1]
+    assert "private-" not in json.dumps(result)
+
+
+def test_missing_details_do_not_hide_the_tag_or_grant_vision(monkeypatch):
+    root = "http://127.0.0.1:11772"
+    _server(monkeypatch, {root + "/api/tags": {"models": [{"model": "m", "digest": "fixture"}]}})
+    def timeout(*args, **kwargs):
+        raise discovery.requests.ReadTimeout()
+    monkeypatch.setattr(discovery.requests.Session, "post", timeout)
+    row, = discovery.query_ollama_models(root)
+    assert row["available"] and "vision" not in row and "tool_calls" not in row
+
+
+def test_cached_local_capabilities_are_isolated(monkeypatch):
+    source = [{"provider": "ollama", "id": "a", "inputModalities": ["text"]}]
+    monkeypatch.setattr(models, "_LOCAL_CACHE", source)
+    models.cached_local_models()[0]["inputModalities"].append("image")
+    assert source[0]["inputModalities"] == ["text"]

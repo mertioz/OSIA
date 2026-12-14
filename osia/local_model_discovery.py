@@ -5,16 +5,24 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
 
 
-def _json_list(session, url: str, field: str, *, headers=None) -> list | None:
+def _read_runtime(session, url: str, *, headers=None, model=None) -> dict | None:
     try:
         timeout = (0.4 if _is_loopback(url) else 1.0, 1.5)
-        response = session.get(url, headers=headers, timeout=timeout, allow_redirects=False)
+        if model is None:
+            response = session.get(url, headers=headers, timeout=timeout, allow_redirects=False)
+        else:
+            # Ollama's read-only show endpoint takes a POST. Never send a prompt.
+            response = session.post(url, json={"model": model}, timeout=timeout, allow_redirects=False)
         if response.status_code != 200:
             return None
         payload = response.json()
@@ -22,8 +30,67 @@ def _json_list(session, url: str, field: str, *, headers=None) -> list | None:
         raise
     except (requests.RequestException, ValueError):
         return None
-    value = payload.get(field) if isinstance(payload, dict) else None
+    return payload if isinstance(payload, dict) else None
+
+
+def _json_list(session, url: str, field: str, *, headers=None) -> list | None:
+    value = (_read_runtime(session, url, headers=headers) or {}).get(field)
     return value if isinstance(value, list) else None
+
+
+def _positive(value):
+    return value if type(value) is int and value > 0 else None
+
+
+def _compatible_metadata(row, props=None) -> dict | None:
+    """Keep only explicit chat, image, tool and *runtime* context facts."""
+    meta = row.get("meta")
+    meta = meta if isinstance(meta, dict) else {}
+    architecture = row.get("architecture")
+    architecture = architecture if isinstance(architecture, dict) else {}
+    inputs = architecture.get("input_modalities", row.get("input_modalities"))
+    outputs = architecture.get("output_modalities", row.get("output_modalities"))
+    if (row.get("type") in ("embedding", "embeddings", "reranker", "decision")
+            or any(isinstance(v, list) and "text" not in v for v in (inputs, outputs))):
+        return None
+    result = {}
+    if isinstance(inputs, list):
+        result["vision"] = "image" in inputs
+    context = _positive(meta.get("n_ctx")) or _positive(row.get("context_length"))
+    if props and props.get("model_alias") == row.get("id"):
+        settings = props.get("default_generation_settings")
+        if isinstance(settings, dict):
+            context = _positive(settings.get("n_ctx")) or context
+        caps = props.get("chat_template_caps")
+        if isinstance(caps, dict) and type(caps.get("supports_tools")) is bool:
+            result["tool_calls"] = caps["supports_tools"] and caps.get("supports_tool_calls") is not False
+        modalities = props.get("modalities")
+        if isinstance(modalities, dict) and type(modalities.get("vision")) is bool:
+            result["vision"] = modalities["vision"]
+    if context:
+        result["context_window"] = context
+    return result
+
+
+def _compatible_rows(session, base_url, headers=None):
+    rows = _json_list(session, base_url.rstrip("/") + "/models", "data", headers=headers)
+    if rows is None:
+        return None
+    props = None
+    if any(isinstance(row, dict) and row.get("owned_by") == "llamacpp" for row in rows):
+        try:
+            props = _read_runtime(session, _server_root(base_url) + "/props", headers=headers)
+        except (requests.ConnectionError, requests.Timeout):
+            pass
+    result = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        mid = _identifier(row.get("id"))
+        facts = _compatible_metadata(row, props if row.get("owned_by") == "llamacpp" else None)
+        if mid and facts is not None and not mid.startswith("text-embedding-"):
+            result.append((mid, facts))
+    return result
 
 
 def _is_loopback(url: str) -> bool:
@@ -118,6 +185,89 @@ def _ollama_disk_models() -> list[dict]:
     return models
 
 
+def _ollama_metadata(row: dict) -> dict | None:
+    if row.get("remote_host") or row.get("remote_model"):
+        return None
+    caps = row.get("capabilities")
+    facts = {}
+    if isinstance(caps, list) and caps:
+        if "completion" not in caps:
+            return None
+        facts.update(vision="vision" in caps, tool_calls="tools" in caps)
+    parameters = row.get("parameters")
+    if isinstance(parameters, str):
+        context = re.search(r"(?m)^[ \t]*num_ctx[ \t]+([1-9][0-9]{0,8})[ \t]*$", parameters)
+        if context:
+            facts["context_window"] = int(context[1])
+    # Training capacity is a ceiling, not the size of the active allocator.
+    info = row.get("model_info")
+    if isinstance(info, dict):
+        maximum = _positive(info.get(str(info.get("general.architecture")) + ".context_length"))
+        if maximum:
+            facts["max_context_length"] = maximum
+    return facts
+
+
+@lru_cache(maxsize=256)
+def _ollama_show(root: str, mid: str, digest: str) -> dict | None:
+    """Cache sanitized, immutable manifest facts by exact server, tag and digest."""
+    with requests.Session() as session:
+        session.trust_env = not _is_loopback(root)
+        data = _read_runtime(session, root + "/api/show", model=mid)
+    if data is None or data.get("error"):
+        raise ValueError("unavailable model metadata")
+    return _ollama_metadata(data)
+
+
+def _ollama_inventory(session, root, rows):
+    tags = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        mid = _identifier(row.get("model") or row.get("name") or row.get("id"))
+        if mid and _ollama_metadata(row) is not None:
+            tags.setdefault(mid, row)
+    running = {}
+    if any(row.get("digest") for row in tags.values()):
+        try:
+            loaded = _json_list(session, root + "/api/ps", "models") or []
+        except (requests.ConnectionError, requests.Timeout):
+            loaded = []
+        for row in loaded:
+            if isinstance(row, dict):
+                running[_identifier(row.get("model") or row.get("name"))] = row
+
+    deadline = time.monotonic() + 2.5
+
+    def describe(mid):
+        row = tags[mid]
+        facts = _ollama_metadata(row)
+        digest = _identifier(row.get("digest"))
+        if digest and time.monotonic() < deadline:
+            try:
+                details = _ollama_show(root, mid, digest)
+                if details is None:
+                    return None
+                facts.update(details)
+            except (requests.RequestException, ValueError):
+                pass  # A failed optional lookup must not hide a listed model.
+        active = running.get(mid, {})
+        if digest and active.get("digest", digest) == digest and _positive(active.get("context_length")):
+            facts["context_window"] = active["context_length"]
+        if "max_context_length" in facts:
+            maximum = facts.pop("max_context_length")
+            # The server may load with a much smaller window than its training limit.
+            fallback = os.environ.get("OLLAMA_CONTEXT_LENGTH", "") if _is_loopback(root) else ""
+            fallback = int(fallback) if re.fullmatch(r"[1-9][0-9]{0,8}", fallback) else 4096
+            facts["context_window"] = min(facts.get("context_window", fallback), maximum)
+        return _model("ollama", mid, available=True, **facts)
+
+    if len(tags) < 2:
+        return list(filter(None, map(describe, tags)))
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="ollama-show") as pool:
+        return list(filter(None, pool.map(describe, tags)))
+
+
 def query_ollama_models(base_url: str) -> list[dict]:
     root = _server_root(base_url)
     with requests.Session() as session:
@@ -125,18 +275,15 @@ def query_ollama_models(base_url: str) -> list[dict]:
         session.trust_env = not _is_loopback(root)
         try:
             rows = _json_list(session, root + "/api/tags", "models")
-            if rows is None:
-                # Also supports a configured local OpenAI-compatible endpoint.
-                rows = _json_list(session, base_url.rstrip("/") + "/models", "data")
+            if rows is not None:
+                return _ollama_inventory(session, root, rows)
+            compatible = _compatible_rows(session, base_url)
+            if compatible is not None:
+                return [_model("ollama", mid, available=True, **facts)
+                        for mid, facts in dict(compatible).items()]
         except (requests.ConnectionError, requests.Timeout):
-            rows = None
-    if rows is None:
-        return _ollama_disk_models() if _is_loopback(root) else []
-    identities = dict.fromkeys(
-        _identifier(row.get("model") or row.get("name") or row.get("id"))
-        for row in rows if isinstance(row, dict) and not (row.get("remote_host") or row.get("remote_model"))
-    )
-    return [_model("ollama", mid, available=True) for mid in identities if mid]
+            pass
+    return _ollama_disk_models() if _is_loopback(root) else []
 
 
 def _lmstudio_disk_models() -> tuple[dict[str, dict], dict[str, str]]:
@@ -201,7 +348,7 @@ def query_lmstudio_models(base_url: str, headers=None) -> list[dict]:
             pass
         if reachable:
             try:
-                compatible = _json_list(session, base_url.rstrip("/") + "/models", "data", headers=headers)
+                compatible = _compatible_rows(session, base_url, headers)
             except (requests.ConnectionError, requests.Timeout):
                 pass
 
@@ -224,18 +371,15 @@ def query_lmstudio_models(base_url: str, headers=None) -> list[dict]:
             if alias:
                 instance_metadata[alias] = (label, _lmstudio_metadata(row, instance))
 
-    for row in compatible or []:
-        if not isinstance(row, dict):
-            continue
-        mid = _identifier(row.get("id"))
-        if not mid or mid in excluded or row.get("type") == "embedding" or mid.startswith("text-embedding-"):
+    for mid, facts in compatible or []:
+        if mid in excluded:
             continue
         label, metadata = instance_metadata.get(mid, ("", {}))
         previous = inventory.get(mid)
         if previous is None and disk_aliases.get(mid):
             previous = inventory.pop(disk_aliases[mid], None)
         if previous is not None and not label:
-            inventory[mid] = {**previous, "id": mid, "available": True, "availability": "listed"}
+            inventory[mid] = {**previous, **facts, "id": mid, "available": True, "availability": "listed"}
         else:
-            inventory[mid] = _model("lmstudio", mid, available=True, label=label, **metadata)
+            inventory[mid] = _model("lmstudio", mid, available=True, label=label, **{**facts, **metadata})
     return list(inventory.values())

@@ -113,9 +113,9 @@ class CapabilityTests(unittest.TestCase):
         self.assertTrue(
             image_input_decision("google", "gemini-2.5-flash", ("image/gif",)).usable
         )
-        self.assertTrue(
-            image_input_decision("xai", "grok-3", ("image/webp",)).usable
-        )
+        # WOR-356 retired grok-3. Only a current vision route can convert WebP.
+        self.assertFalse(image_input_decision("xai", "grok-3", ("image/webp",)).usable)
+        self.assertTrue(image_input_decision("xai", "grok-4.7", ("image/webp",)).usable)
         self.assertTrue(
             image_input_decision("openai", "gpt-5.4", ("image/gif",)).usable
         )

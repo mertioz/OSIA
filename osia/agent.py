@@ -456,20 +456,39 @@ def get_system_prompt(
     )
     from osia.slash_commands import current_chat_commands, current_control_disabled
 
+    from osia.models import LOCAL_PROVIDERS
+
     chat_directives = current_chat_commands()
     surface = current_tool_surface()
-    compact_tools = False
+    context_limit = None
     if provider and model and provider != "chatgpt_account":
         from osia.conversation_context import resolve_context_limit
 
-        compact_tools = resolve_context_limit(provider, model) <= 32_768
-    body = replace_static_tool_prompt_section(SYSTEM_PROMPT_CORE, compact=compact_tools)
+        context_limit = resolve_context_limit(provider, model)
+    compact_tools = context_limit is not None and context_limit <= 32_768
+    short_local = compact_tools and provider in LOCAL_PROVIDERS
+    if short_local:
+        from osia.local_model_prompt import local_system_prompt
+
+        body = local_system_prompt(context_limit, SYSTEM_PROMPT_CORE)
+    else:
+        body = replace_static_tool_prompt_section(SYSTEM_PROMPT_CORE, compact=compact_tools)
     if model and provider:
         body = f"OSIA model: {model} ({provider}).\n\n" + body
-    body += (
-        f"\n\n[PROJECT ROOT: {_PROJECT_DIR}]"
-        f"\n[DESKTOP PATH: {get_desktop_path()}]"
-    )
+    desktop = get_desktop_path()
+    if provider in LOCAL_PROVIDERS:
+        # Include redirected Windows desktops and Linux XDG locations. Forward
+        # slashes keep absolute paths valid in JSON produced by small models.
+        from osia.pdf_renderer import PdfRenderError, resolve_destination
+
+        try:
+            _, desktop = resolve_destination("desktop")
+        except (PdfRenderError, OSError):
+            pass
+        body += (f"\n\n[PROJECT ROOT: {Path(_PROJECT_DIR).as_posix()}]"
+                 f"\n[DESKTOP PATH: {Path(desktop).as_posix()}]")
+    else:
+        body += f"\n\n[PROJECT ROOT: {_PROJECT_DIR}]\n[DESKTOP PATH: {desktop}]"
     # User-owned personality and valid skills are reread for hot changes.
     try:
         from osia import personality
@@ -517,7 +536,7 @@ def get_system_prompt(
             "after the tool reports success. The user can then select it with /skill."
         )
 
-    if surface == "":
+    if surface == "" and (not short_local or context_limit >= 32_768):
         from osia.chat_routing import execution_prompt
 
         body = body + "\n\n" + execution_prompt()
@@ -13308,6 +13327,11 @@ class OSIAAgent:
                 saved_language=self.lang,
                 reference=current_conversation_id,
             )
+        # The server may have resumed a saved local selection without opening
+        # the picker. Refresh on the turn worker, never on a UI rendering path.
+        from osia.models import LOCAL_PROVIDERS, get_local_models
+        if self.provider in LOCAL_PROVIDERS:
+            get_local_models()
         self.set_turn_context(turn_context)
 
         def _run_scoped():
@@ -13648,8 +13672,12 @@ class OSIAAgent:
         active_execution_strategy = (
             _execution_strategy.current_execution_strategy()
         )
+        from osia.models import LOCAL_PROVIDERS
+        local_provider = self.provider in LOCAL_PROVIDERS
         if self._terminality_controller is not None:
-            completion_prompt = self._terminality_controller.completion_instruction()
+            completion_prompt = self._terminality_controller.completion_instruction(
+                **({"inline_objective": user_text} if local_provider else {})
+            )
             if completion_prompt:
                 self.messages.append({
                     "role": "user", "_internal": True, "_completion_context": True,
@@ -15239,12 +15267,18 @@ class OSIAAgent:
                         )
                     else:
                         display_text = text_part
-                    result_entry = (
-                        localized_text(
-                            "tool_result_header", self.lang, tool=tool_name,
+                    if local_provider:
+                        outcome = execution_record.outcome
+                        status = ("completed" if outcome == ExecutionOutcome.SUCCESS_VERIFIED
+                                  else getattr(outcome, "value", str(outcome)))
+                        result_entry = f"{tool_name} {status}. Output follows:\n{display_text}"
+                    else:
+                        result_entry = (
+                            localized_text(
+                                "tool_result_header", self.lang, tool=tool_name,
+                            )
+                            + f"\n{display_text}"
                         )
-                        + f"\n{display_text}"
-                    )
                     active_execution_strategy = (
                         _execution_strategy.current_execution_strategy()
                     )
@@ -15252,7 +15286,9 @@ class OSIAAgent:
                         result_entry += (
                             "\n\n" + active_execution_strategy.model_feedback()
                         )
-                    if self._terminality_controller is not None:
+                    # The canonical controller retains its typed receipts. A raw
+                    # receipt ID next to a file's text can be copied as file data.
+                    if self._terminality_controller is not None and not local_provider:
                         receipt = self._terminality_controller.receipt_reference(
                             execution_record.result, str(execution_record.tool_attempt_id or ""),
                         )
@@ -15324,9 +15360,14 @@ class OSIAAgent:
                 # write its complete final answer — never end the turn with
                 # nothing (the "je n'ai pas réussi à formuler une réponse
                 # finale" fallback).
-                synthesis_instruction = localized_text(
-                    "tools_complete_instruction", self.lang,
-                )
+                if local_provider:
+                    synthesis_instruction = (
+                        "Use this output to complete the remaining actions. If finished, answer directly."
+                    )
+                else:
+                    synthesis_instruction = localized_text(
+                        "tools_complete_instruction", self.lang,
+                    )
                 feedback_text = (
                     f"<tool_result>\n{feedback}\n</tool_result>\n"
                     f"{synthesis_instruction}"

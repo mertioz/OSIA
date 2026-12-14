@@ -243,23 +243,26 @@ def _query_lmstudio_models() -> list:
 def _query_local_models() -> list:
     with perf_timer("models.get_local_models (runtime discovery)"):
         out = []
-        for probe in (_query_ollama_models, _query_lmstudio_models):
-            try:
-                out.extend(probe())
-            except Exception:
-                continue
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="local-list") as pool:
+            probes = [pool.submit(probe) for probe in (_query_ollama_models, _query_lmstudio_models)]
+            for probe in probes:
+                try:
+                    out.extend(probe.result())
+                except Exception:
+                    continue
         return out
 
 
 def cached_local_models() -> list:
     """Return the last known local-model snapshot without starting a process."""
     with _LOCAL_CACHE_LOCK:
-        return list(_LOCAL_CACHE or [])
+        return copy.deepcopy(_LOCAL_CACHE or [])
 
 
 def _local_cache_fresh(now: float | None = None) -> bool:
     now = time.monotonic() if now is None else now
-    return _LOCAL_CACHE is not None and (now - _LOCAL_CACHE_AT) < _LOCAL_TTL
+    return (_LOCAL_CACHE is not None and _LOCAL_CACHE_AT > 0
+            and (now - _LOCAL_CACHE_AT) < _LOCAL_TTL)
 
 
 def _finish_local_refresh(out: list, epoch: int) -> None:
@@ -270,7 +273,7 @@ def _finish_local_refresh(out: list, epoch: int) -> None:
     follow_up = False
     with _LOCAL_CACHE_LOCK:
         if epoch == _LOCAL_CACHE_EPOCH:
-            _LOCAL_CACHE = list(out)
+            _LOCAL_CACHE = copy.deepcopy(out)
             _LOCAL_CACHE_AT = time.monotonic()
             callbacks = list(_LOCAL_REFRESH_CALLBACKS)
             _LOCAL_REFRESH_CALLBACKS.clear()
@@ -282,7 +285,7 @@ def _finish_local_refresh(out: list, epoch: int) -> None:
             follow_up = True
     for callback in callbacks:
         try:
-            callback(list(out))
+            callback(copy.deepcopy(out))
         except Exception:
             pass
     if follow_up:
@@ -327,10 +330,8 @@ def get_local_models() -> list:
     """
     global _LOCAL_REFRESH_IN_FLIGHT
     with _LOCAL_CACHE_LOCK:
-        if _local_cache_fresh():
-            return list(_LOCAL_CACHE or [])
-        if _LOCAL_REFRESH_IN_FLIGHT:
-            return list(_LOCAL_CACHE or [])
+        if _local_cache_fresh() or _LOCAL_REFRESH_IN_FLIGHT:
+            return copy.deepcopy(_LOCAL_CACHE or [])
         _LOCAL_REFRESH_IN_FLIGHT = True
         epoch = _LOCAL_CACHE_EPOCH
     out = _query_local_models()
@@ -405,9 +406,8 @@ def remote_refresh_due() -> bool:
 
 def model_metadata(provider, model_id):
     if provider in LOCAL_PROVIDERS:
-        entry = next((item for item in cached_local_models()
-                      if item["provider"] == provider and item["id"] == model_id), None)
-        return copy.deepcopy(entry)
+        return next((item for item in cached_local_models()
+                     if item["provider"] == provider and item["id"] == model_id), None)
     with _DISCOVERY_LOCK:
         remote = _DISCOVERY.get(provider, {}).get("models", [])
         entry = next((m for m in remote if m["id"] == model_id), None)

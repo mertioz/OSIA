@@ -212,6 +212,24 @@ def test_openai_search_uses_both_label_and_exact_id_without_changing_selection(m
     assert models._current_model == "chat-latest" and chosen.count() == 0
 
 
+def test_local_rescan_and_model_facts_do_not_change_selection(models):
+    models.set_inventory([
+        {**inventory()[0], "provider_id": "lmstudio", "model_id": "offline", "available": False},
+        {**inventory()[1], "provider_id": "lmstudio", "model_id": "loaded",
+         "capabilities": {"vision": True, "tool_calls": True, "context_window": 8192}},
+    ])
+    models._show_provider("lmstudio")
+    scan = QSignalSpy(models.local_rescan_requested)
+    chosen = QSignalSpy(models.model_changed)
+    models._rescan.click()
+    assert scan.count() == 1 and chosen.count() == 0
+    ready = models._host_layout.itemAt(0).widget()
+    assert ready._mid == "loaded" and "8192" in ready._sub_text
+    assert ui.i18n.t("models.local_images") in ready.toolTip()
+    assert ui.i18n.t("models.local_tools") in ready.toolTip()
+    assert not models._host_layout.itemAt(1).widget().isEnabled()
+
+
 def test_changed_availability_and_nested_capabilities_refresh_models(models):
     data = inventory()
     models.set_inventory(data)

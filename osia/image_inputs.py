@@ -38,6 +38,7 @@ _ALL_OSIA_IMAGE_MIMES = frozenset({
     "image/webp",
 })
 
+_LOCAL_IMAGE_ENCODING = ("openai_image_url", frozenset({"image/jpeg", "image/png"}))
 _ADAPTERS = {
     "anthropic": ("openai_image_url", _ALL_OSIA_IMAGE_MIMES),
     "chatgpt_account": ("app_server_local_image", _ALL_OSIA_IMAGE_MIMES),
@@ -50,7 +51,7 @@ _ADAPTERS = {
         "openai_image_url",
         frozenset({"image/jpeg", "image/png"}),
     ),
-    "lmstudio": ("openai_image_url", frozenset({"image/jpeg", "image/png"})),
+    "lmstudio": _LOCAL_IMAGE_ENCODING,
     "mistral": (
         "mistral_image_url",
         frozenset({"image/jpeg", "image/png"}),
@@ -1978,6 +1979,9 @@ def image_input_decision(
     model = str(model or "")
     model_known, model_vision, account_permits = _known_model_vision(provider, model)
     adapter = _ADAPTERS.get(provider)
+    if provider == "ollama" and model_vision:
+        # Enable image input only for an explicitly discovered vision model.
+        adapter = _LOCAL_IMAGE_ENCODING
     adapter_supported = adapter is not None
     encoding = adapter[0] if adapter else None
     accepted = adapter[1] if adapter else frozenset()
@@ -2100,7 +2104,8 @@ def _normalized_artifact_for_provider(
     artifact: ImageArtifact,
     provider: str,
 ) -> ImageArtifact:
-    adapter = _ADAPTERS.get(str(provider or "").lower())
+    provider_id = str(provider or "").lower()
+    adapter = _LOCAL_IMAGE_ENCODING if provider_id == "ollama" else _ADAPTERS.get(provider_id)
     accepted = adapter[1] if adapter else frozenset()
     wire_limit = _PROVIDER_WIRE_MAX_BYTES.get(
         str(provider or "").lower(), MAX_NORMALIZED_IMAGE_BYTES,

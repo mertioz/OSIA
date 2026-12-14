@@ -897,9 +897,19 @@ def build_context(
         if context_limit is not None
         else resolve_context_limit(provider, model)
     )
-    if resolved_limit < 8_192:
+    from osia.models import LOCAL_PROVIDERS
+    local = str(provider or "").strip().lower() in LOCAL_PROVIDERS
+    if resolved_limit < (4_096 if local else 8_192):
         raise ContextBuildError("invalid_context_limit")
     budget = _input_budget(resolved_limit)
+    if local and resolved_limit < 32_768:
+        # Preserve normal history compaction when it fits. On small windows,
+        # leave room for the tool inventory AND at least a quarter window of
+        # conversation, while keeping 1/8 headroom for the runtime.
+        instructions = sum(estimate_message_tokens(m) for m in before
+                           if m.get("role") in {"system", "developer"})
+        budget = min(resolved_limit - resolved_limit // 8,
+                     max(budget, resolved_limit // 2, instructions + resolved_limit // 4))
     before_tokens = estimate_messages_tokens(before)
     native_compaction = str(provider or "").strip().lower() == "chatgpt_account"
     full_history = before_tokens <= budget and (not force_compaction or len(entries) <= RECENT_MESSAGE_COUNT + 1)

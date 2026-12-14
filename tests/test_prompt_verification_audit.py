@@ -41,7 +41,7 @@ def test_effective_wire_prompt_contains_one_proportionate_policy(provider):
     assert system.count("## Public progress updates") == 1
     assert system.count("## Available OSIA capabilities") == 1
     assert "natural first-person sentences in the user's language" in system
-    assert "do not narrate every tool action" in system
+    assert "do not narrate every tool action" in system.casefold()
     assert "Reuse fresh, authoritative receipts" in system
     assert "without a concrete reason" in system
     assert "Unknown effects remain uncertain" in system
@@ -49,7 +49,9 @@ def test_effective_wire_prompt_contains_one_proportionate_policy(provider):
     assert "never repeat a successful mutation" not in system
     assert "reconcile an uncertain effect before retrying" not in system
     assert "Retry only with positive evidence" not in system
-    assert "French (fr)" in system
+    # UI locale must never inject a response language into the selected model.
+    assert "French (fr)" not in system
+    assert "[TURN RESPONSE LANGUAGE]" not in system
 
 
 def test_actual_account_prepare_delivers_canonical_guidance_and_reuses_fresh_thread():

@@ -3756,8 +3756,22 @@ class _ModelRow(QFrame):
         self._provider = model.get("provider", "")
         self._name_text = str(model.get("label") or model["id"])
         self._sub_text = str(model.get("id", ""))
-        if self._provider in LOCAL_PROVIDERS and model.get("available") is False:
-            self._sub_text = i18n.t("models.local_not_served") + " · " + self._sub_text
+        if self._provider in LOCAL_PROVIDERS:
+            facts = model.get("capabilities") or {}
+            details = []
+            if model.get("available") is False:
+                details.append(i18n.t("models.local_not_served"))
+            else:
+                context = facts.get("context_window")
+                if type(context) is int and context > 0:
+                    details.append(i18n.t("models.local_context", count=context))
+                if facts.get("vision") is True:
+                    details.append(i18n.t("models.local_images"))
+                if facts.get("tool_calls") is True:
+                    details.append(i18n.t("models.local_tools"))
+            if details:
+                self._sub_text = " · ".join(details)
+                self.setToolTip(self._mid + "\n" + self._sub_text)
         self._reasoning_chip_text = ""
         if reasoning_options is not None:
             self._reasoning_options = list(reasoning_options)
@@ -4081,6 +4095,7 @@ class _ModelPanel(QWidget):
     account_refresh_requested = Signal()
     local_models_refresh_requested = Signal()
     remote_models_refresh_requested = Signal()
+    local_rescan_requested = Signal()
 
     PROVIDER_ORDER = (
         "chatgpt_account", "anthropic", "openai", "deepseek", "google",
@@ -4114,6 +4129,11 @@ class _ModelPanel(QWidget):
         header.addWidget(self._back_btn)
         header.addWidget(self._title)
         header.addStretch()
+        self._rescan = QPushButton(i18n.t("models.local_refresh"))
+        self._rescan.setObjectName("ghostBtn")
+        self._rescan.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._rescan.clicked.connect(lambda: self.local_rescan_requested.emit())
+        header.addWidget(self._rescan)
         outer.addLayout(header)
 
         self._sub = QLabel(i18n.t("models.choose_provider_sub"))
@@ -4163,6 +4183,7 @@ class _ModelPanel(QWidget):
 
     def _retranslate(self) -> None:
         self._back_btn.setText("←  " + i18n.t("models.back"))
+        self._rescan.setText(i18n.t("models.local_refresh"))
         self.refresh()
 
     def set_remote_models(self, remote: list) -> None:
@@ -4287,6 +4308,7 @@ class _ModelPanel(QWidget):
             entry.get("provider_id") == self._view for entry in self._inventory
         ):
             self._view = None
+        self._rescan.setVisible(self._view is None or self._view in LOCAL_PROVIDERS)
         if self._view is None:
             self._build_grid()
         else:
@@ -4349,7 +4371,7 @@ class _ModelPanel(QWidget):
             if entry.get("provider_id") == provider
         ]
         if provider not in {"openai", "chatgpt_account"}:
-            models.sort(key=lambda m: m.get("label", ""))
+            models.sort(key=lambda m: (provider in LOCAL_PROVIDERS and not m["available"], m["label"]))
         remaining = 0
         if searchable:
             terms = self._model_search.text().casefold().split()
@@ -12207,6 +12229,7 @@ class MainPopup(QWidget):
             self._request_local_models_refresh
         )
         self._models.remote_models_refresh_requested.connect(self._refresh_remote_if_due)
+        self._models.local_rescan_requested.connect(self._rescan_local_models)
         self._settings.local_models_refresh_requested.connect(
             self._request_local_models_refresh
         )
@@ -13046,6 +13069,10 @@ class MainPopup(QWidget):
     def _request_local_models_refresh(self) -> None:
         refresh_local_models_async(self._publish_local_models)
 
+    def _rescan_local_models(self) -> None:
+        self._models._rescan.setEnabled(False)
+        refresh_local_models_async(self._publish_local_models, force=True)
+
     def _request_remote_catalogue(self) -> None:
         from osia.models import discover_models_async
 
@@ -13062,6 +13089,7 @@ class MainPopup(QWidget):
 
     @Slot(list)
     def _apply_local_models(self, _models: list) -> None:
+        self._models._rescan.setEnabled(True)
         self._settings._apply_local_models_snapshot()
         self._refresh_model_inventory()
 

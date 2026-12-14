@@ -534,12 +534,17 @@ class TurnTerminalityController:
             self._state["completion_text"] = ""
             self._persist()
 
-    def completion_instruction(self) -> str:
+    def completion_instruction(self, *, inline_objective: str | None = None) -> str:
         from osia.outcome_contract import completion_instruction, OutcomeContract
         state = self.snapshot()
         if not state.get("outcome_contract"):
             return ""
-        return completion_instruction(OutcomeContract.from_dict(state["outcome_contract"]))
+        contract = OutcomeContract.from_dict(state["outcome_contract"])
+        if inline_objective == contract.objective and not contract.requirements:
+            # Short local prompts already contain the completion policy and the
+            # original request. Keep notes and distinct resume objectives intact.
+            return ""
+        return completion_instruction(contract)
 
     def completion_continuation_active(self) -> bool:
         with self._lock:

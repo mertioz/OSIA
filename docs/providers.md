@@ -43,6 +43,30 @@ format can require adapter changes. ChatGPT Account uses only the models
 returned by its own Codex runtime. DeepSeek retains the single stable ID
 `deepseek-flash`.
 
+## Local models on the PC
+
+Start Ollama or LM Studio and open the model picker. **Refresh local** checks
+again immediately. A model found only on disk stays disabled until the server
+lists its exact ID. OSIA queries the configured servers concurrently without
+starting them or installing weights. Mobile uses the same IDs and capabilities.
+
+- [Ollama](https://github.com/ollama/ollama/blob/main/docs/api.md) supplies
+  local tags and model capabilities. OSIA caches capabilities by server, tag
+  and digest. [Running instances](https://docs.ollama.com/api/ps) supply the
+  active context length. For unloaded models OSIA checks the model parameters
+  and loopback environment, then uses a conservative estimate when only a
+  training maximum is available.
+- [LM Studio](https://lmstudio.ai/docs/developer/rest/list) supplies instance
+  IDs, context settings and capabilities. The compatible API determines which
+  IDs can be selected. A configured llama.cpp server can also report its
+  active window, image support and tool template for the exact loaded alias.
+- For local contexts from 4,096 through 32,768 tokens, OSIA renders shorter
+  tool signatures. Every available tool and top-level field remains visible.
+  The selected model issues calls through the usual Chat parser and full
+  schema validation. Errors include the relevant schema for correction.
+  A large attachment or many connected tools may still exceed a small window.
+  Increase the loaded context in the local server and refresh the picker.
+
 ## PC and Mobile
 
 [osia/mobile_model_catalogue.py](../osia/mobile_model_catalogue.py) projects the
@@ -59,7 +83,7 @@ options. Mobile does not maintain another authoritative provider/model list.
 | Gemini / Groq / Mistral | Discovery in models.py, shared [model capabilities](../osia/model_capabilities.py) and [reasoning options](reasoning-capabilities.md) |
 | DeepSeek | [Canonical model and images](deepseek.md) |
 | xAI / Grok | [Grok](grok.md), separate from GroqCloud |
-| Ollama | Local discovery in models.py |
+| Ollama and LM Studio | [Discovery](../osia/local_model_discovery.py) and [short local prompts](../osia/local_model_prompt.py) |
 
 ## Requests and provider state
 
