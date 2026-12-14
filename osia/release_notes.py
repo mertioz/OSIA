@@ -63,6 +63,21 @@ class ReleaseEntry:
 
 _RELEASES = (
     ReleaseEntry(
+        version="0.9.348", released_on="2026-12-14", public=True,
+        changes_en=(
+            "New OpenAI models can appear as soon as your account lists them and their capabilities are verified. Search the OpenAI picker by name or ID.",
+            "Refresh Ollama and LM Studio models from the picker. See their context size and support for images and tools on PC and paired mobile devices.",
+            "Local models use shorter instructions for PC tasks. Smaller context windows now have room for the request and tool results.",
+            "Updated compatibility with the ChatGPT account runtime.",
+        ),
+        changes_fr=(
+            "Les nouveaux modèles OpenAI apparaissent dès que votre compte les propose et que leurs capacités sont vérifiées. Recherchez-les par nom ou identifiant.",
+            "Actualisez les modèles Ollama et LM Studio dans le sélecteur. Consultez leur taille de contexte et leur prise en charge des images et des outils sur le PC et le mobile associé.",
+            "Les modèles locaux reçoivent des instructions plus courtes pour les tâches sur PC. Les petites fenêtres de contexte gardent de la place pour la demande et les résultats des outils.",
+            "Compatibilité améliorée avec le moteur du compte ChatGPT.",
+        ),
+    ),
+    ReleaseEntry(
         version="0.9.344", released_on="2026-12-13", public=True,
         changes_en=(
             "See the next start time and last result for each scheduled task. Stop a running task without interrupting another one. Interrupted one-time tasks are no longer started again automatically.",
