@@ -1131,6 +1131,22 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "zh": "无法加载对话，正在重试…", "ja": "読み込めません。再試行しています…",
         "de": "Laden fehlgeschlagen. Neuer Versuch…", "es": "Error al cargar. Reintentando…",
     },
+    "conversations.incomplete": {
+        "en": "Some conversations or projects couldn’t be read on the PC. Check the local files.",
+        "fr": "Certaines conversations ou certains projets sont illisibles sur le PC. Vérifiez les fichiers locaux.",
+        "zh": "电脑无法读取部分对话或项目。请检查本地文件。",
+        "ja": "PC で一部の会話やプロジェクトを読み込めません。ローカルファイルを確認してください。",
+        "de": "Einige Unterhaltungen oder Projekte sind auf dem PC nicht lesbar. Prüfe die lokalen Dateien.",
+        "es": "No se pudieron leer algunos proyectos o conversaciones en el PC. Revisa los archivos locales.",
+    },
+    "conversations.selection_changed": {
+        "en": "The selection changed. Review the list before deleting.",
+        "fr": "La sélection a changé. Vérifiez la liste avant de supprimer.",
+        "zh": "所选内容已更改。删除前请检查列表。",
+        "ja": "選択内容が変わりました。削除前に一覧を確認してください。",
+        "de": "Die Auswahl hat sich geändert. Prüfe die Liste vor dem Löschen.",
+        "es": "La selección ha cambiado. Revisa la lista antes de eliminar.",
+    },
     "conversations.empty": {
         "en": "No conversations",
         "fr": "Aucune conversation",

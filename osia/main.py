@@ -255,8 +255,6 @@ def _notify_mobile_conversation_changed(
                     result = {}
                 print(
                     "[OSIA DeleteTrace] origin=PC phase=notification_result "
-                    f"conversation_id={str(conv_id or '')!r} "
-                    f"operation_id={str(operation_id or '')!r} "
                     f"action={str(action or 'upsert')} "
                     f"revision={max(0, int(revision or 0))} "
                     f"broadcast={bool(result.get('broadcast'))} "
@@ -4205,8 +4203,7 @@ def wake_mode(startup=None, maintenance=None):
             context["selection_epoch"] = selection_epoch[0]
         print(
             "[OSIA DeleteTrace] origin=PC phase=ui_removed "
-            f"request_id={request_id!r} action={action} "
-            f"conversation_ids={sorted(conv_ids)!r} "
+            f"action={action} count={len(conv_ids)} "
             f"ui_removed_at_unix_ns={time.time_ns()}",
             flush=True,
         )
@@ -4220,15 +4217,11 @@ def wake_mode(startup=None, maintenance=None):
         operation_id: str = "",
     ) -> None:
         def worker() -> None:
-            for conv_id in sorted(conv_ids):
-                print(
-                    "[OSIA DeleteTrace] origin=PC phase=canonical_start "
-                    f"conversation_id={conv_id!r} request_id={request_id!r} "
-                    f"operation_id={operation_id!r} "
-                    f"persistence_location={str(conversations.CONVERSATIONS_DIR)!r} "
-                    f"started_at_unix_ns={time.time_ns()}",
-                    flush=True,
-                )
+            print(
+                "[OSIA DeleteTrace] origin=PC phase=canonical_start "
+                f"count={len(conv_ids)} started_at_unix_ns={time.time_ns()}",
+                flush=True,
+            )
             result = {
                 "request_id": request_id,
                 "action": "bulk" if expected_count is not None else "single",
@@ -4262,6 +4255,7 @@ def wake_mode(startup=None, maintenance=None):
                     deletion = conversations.delete_confirmed_ungrouped_conversations(
                         expected_count,
                         operation_id=operation_id,
+                        expected_ids=sorted(conv_ids),
                     )
                     result.update(deletion)
                     result["success"] = bool(deletion.get("success"))
@@ -4279,17 +4273,14 @@ def wake_mode(startup=None, maintenance=None):
                     f"{type(exc).__name__}",
                     flush=True,
                 )
-            for conv_id in sorted(result.get("deleted_ids") or conv_ids):
-                print(
-                    "[OSIA DeleteTrace] origin=PC phase=canonical_result "
-                    f"conversation_id={conv_id!r} request_id={request_id!r} "
-                    f"operation_id={result.get('operation_id')!r} "
-                    f"success={bool(result.get('success'))} "
-                    f"snapshot_revision={int(result.get('revision') or 0)} "
-                    f"persistence_location={str(conversations.CONVERSATIONS_DIR)!r} "
-                    f"completed_at_unix_ns={time.time_ns()}",
-                    flush=True,
-                )
+            print(
+                "[OSIA DeleteTrace] origin=PC phase=canonical_result "
+                f"success={bool(result.get('success'))} "
+                f"deleted_count={len(result.get('deleted_ids') or [])} "
+                f"snapshot_revision={int(result.get('revision') or 0)} "
+                f"completed_at_unix_ns={time.time_ns()}",
+                flush=True,
+            )
             try:
                 bridge.conversation_delete_finished.emit(result)
             except RuntimeError:
@@ -4336,6 +4327,8 @@ def wake_mode(startup=None, maintenance=None):
         if not result.get("success"):
             try:
                 rollback_snapshot = conversations.conversation_snapshot()
+                if rollback_snapshot.get("snapshot_error"):
+                    rollback_snapshot = context.get("snapshot")
             except Exception:
                 rollback_snapshot = context.get("snapshot")
             popup.set_optimistic_conversation_deletions(
@@ -4601,6 +4594,7 @@ def wake_mode(startup=None, maintenance=None):
                 folder_id,
                 request.get("expected_count"),
                 operation_id=operation_id,
+                expected_ids=request.get("expected_ids"),
             )
             if result.get("success"):
                 deleted_ids = set(result.get("deleted_ids") or [])
@@ -4628,11 +4622,15 @@ def wake_mode(startup=None, maintenance=None):
                     operation_id=result.get("operation_id", ""),
                     action="folders",
                 )
+        if not result.get("success") and (
+            action == "delete" or result.get("error") == "project_index_unavailable"
+        ):
+            popup.show_conversation_delete_failed(str(result.get("error") or ""))
         popup.refresh_conversations(active_conv["id"] if active_conv else None)
         if result.get("success") and action == "new_conversation":
             popup.show_chat()
 
-    def handle_bulk_delete_ungrouped(expected_count: int):
+    def handle_bulk_delete_ungrouped(expected_count: int, expected_ids: list):
         if pending_delete_ids:
             popup.show_conversation_delete_in_progress()
             return
@@ -4642,6 +4640,9 @@ def wake_mode(startup=None, maintenance=None):
             for item in snapshot.get("items") or []
             if not str(item.get("folder_id") or "")
         }
+        if deleting_ids != set(expected_ids):
+            popup.show_conversation_delete_failed("ungrouped_count_changed")
+            return
         busy_ids = {
             conv_id for conv_id in deleting_ids
             if _is_conversation_busy(conv_id)

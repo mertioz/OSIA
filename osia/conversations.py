@@ -717,22 +717,80 @@ def _normalize_folder_state(raw) -> dict:
     return state
 
 
-def _load_folder_state_unlocked() -> dict:
-    path = _folder_state_path()
-    if not path.exists():
-        # Migration is intentionally lossless and lazy: every pre-WOR-243
-        # conversation is represented as ungrouped without rewriting its file.
-        state = _default_folder_state()
-        _recover_bulk_transactions_unlocked(state)
-        return state
+def _valid_folder_index(raw: object) -> bool:
+    """Reject lossy normalization before recovery, sharing or any mutation."""
+    if not isinstance(raw, dict):
+        return False
+    version = raw.get("schema_version", FOLDER_STATE_SCHEMA_VERSION)
+    revision = raw.get("revision", 0)
+    if (type(version) is not int or version != FOLDER_STATE_SCHEMA_VERSION
+            or type(revision) is not int or revision < 0):
+        return False
+    folders = raw.get("folders")
+    memberships = raw.get("memberships")
+    recent = raw.get("recent_operations", [])
+    if not isinstance(folders, list) or not isinstance(memberships, dict) or not isinstance(recent, list):
+        return False
+    known = set()
+    for folder in folders:
+        if not isinstance(folder, dict):
+            return False
+        key = folder.get("id")
+        name = folder.get("name")
+        if (not isinstance(key, str) or not key or key.strip() != key or len(key) > 160
+                or key in known or not isinstance(name, str) or not name.strip()
+                or len(name) > FOLDER_NAME_MAX_LEN
+                or type(folder.get("allow_folder_context", False)) is not bool
+                or type(folder.get("collapsed", False)) is not bool):
+            return False
+        known.add(key)
+    if any(not key.strip() or any(char in key for char in ("/", "\\", ":", "\0"))
+           or not isinstance(value, str) or value not in known
+           for key, value in memberships.items()):
+        return False
+    return all(
+        isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+        and isinstance(item.get("kind"), str) and item["kind"]
+        and isinstance(item.get("result"), dict)
+        for item in recent
+    )
+
+
+def _load_folder_state_unlocked() -> dict | None:
+    """Only absence means a legacy store. An unreadable index is not empty."""
     try:
-        state = _normalize_folder_state(
-            json.loads(path.read_text(encoding="utf-8"))
-        )
-    except (OSError, json.JSONDecodeError):
+        raw = json.loads(_folder_state_path().read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
         state = _default_folder_state()
-    _recover_bulk_transactions_unlocked(state)
+    except (OSError, ValueError, RecursionError):
+        return None
+    else:
+        if not _valid_folder_index(raw):
+            return None
+        try:
+            state = _normalize_folder_state(raw)
+        except (ValueError, TypeError, OverflowError):
+            return None
+    # A missing receipt is meaningful only after reading an intact index.
+    if not _recover_bulk_transactions_unlocked(state):
+        return None
     return state
+
+
+def _index_failure(operation_id: str) -> dict:
+    return {
+        "success": False, "error": "project_index_unavailable",
+        "operation_id": operation_id, "deleted_ids": [], "replayed": False,
+    }
+
+
+def unavailable_conversation_snapshot() -> dict:
+    # Omit the list entirely so older clients also cannot mistake a failed
+    # read for proof that every previously visible conversation was removed.
+    return {
+        "type": "conversations", "version": CONVERSATIONS_SNAPSHOT_VERSION,
+        "snapshot_error": "project_index_unavailable",
+    }
 
 
 def _remove_committed_chat_files(paths) -> bool:
@@ -762,12 +820,13 @@ def _remove_committed_chat_files(paths) -> bool:
     return removed
 
 
-def _recover_bulk_transactions_unlocked(state: dict) -> None:
+def _recover_bulk_transactions_unlocked(state: dict) -> bool:
     """Finish or roll back interrupted Project conversation transactions."""
 
     root = _folder_state_path().parent
     if not root.exists():
-        return
+        return True
+    complete = True
     completed = {
         (
             str(item.get("id") or ""),
@@ -779,6 +838,7 @@ def _recover_bulk_transactions_unlocked(state: dict) -> None:
         *root.glob("bulk-*"),
         *root.glob("project-create-*"),
         *root.glob("project-delete-*"),
+        *root.glob("single-delete-*"),
     ]
     for transaction in transactions:
         if not transaction.is_dir():
@@ -786,8 +846,10 @@ def _recover_bulk_transactions_unlocked(state: dict) -> None:
         manifest_path = transaction / "manifest.json"
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError, RecursionError):
             # Unknown data under the metadata directory is never destroyed.
+            continue
+        if not isinstance(manifest, dict):
             continue
         operation_id = str(manifest.get("operation_id") or "")
         kind = str(manifest.get("kind") or "delete_ungrouped")
@@ -798,6 +860,7 @@ def _recover_bulk_transactions_unlocked(state: dict) -> None:
                 "create_in_folder",
                 "delete_folder",
                 "delete_ungrouped",
+                "delete_single",
             }
             or not isinstance(names, list)
         ):
@@ -840,12 +903,33 @@ def _recover_bulk_transactions_unlocked(state: dict) -> None:
                 recovered = False
         recovered = _remove_committed_chat_files(committed_deletions) and recovered
         if not recovered:
+            complete = False
             continue
+        _finish_transaction(transaction)
+    return complete
+
+
+def _finish_transaction(directory: Path) -> None:
+    try:
+        (directory / "manifest.json").unlink(missing_ok=True)
+        directory.rmdir()
+    except OSError:
+        pass
+
+
+def _rollback_moves(directory: Path, moved: list[tuple[Path, Path]]) -> None:
+    """Leave the manifest in place while any original file is still staged."""
+    restored = True
+    for original, staged in reversed(moved):
         try:
-            manifest_path.unlink(missing_ok=True)
-            transaction.rmdir()
+            if original.exists():
+                restored = False
+                continue
+            os.replace(staged, original)
         except OSError:
-            pass
+            restored = False
+    if restored:
+        _finish_transaction(directory)
 
 
 def _write_folder_state_unlocked(state: dict) -> None:
@@ -878,6 +962,8 @@ def _mutate_folder_state(operation_id: str | None, kind: str, mutate) -> dict:
         op_id = f"op_{uuid.uuid4().hex}"
     with _store_lock():
         state = _load_folder_state_unlocked()
+        if state is None:
+            return _index_failure(op_id)
         for previous in state.get("recent_operations") or []:
             if previous.get("id") != op_id:
                 continue
@@ -1189,15 +1275,17 @@ def get_conversation(conv_id: str) -> dict | None:
     """Load a single conversation by id, or ``None`` if it doesn't exist
     or the file is unreadable.
     """
-    if not conv_id:
+    if not isinstance(conv_id, str) or not conv_id or any(c in conv_id for c in ("/", "\\", ":", "\0")):
         return None
     path = _path_for(conv_id)
-    if not path.exists():
-        return None
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
         return None
+    if (not isinstance(data, dict) or data.get("id") != conv_id
+            or not isinstance(data.get("messages", []), list)):
+        return None
+    return data
 
 
 def store_chatgpt_thread(
@@ -1314,7 +1402,12 @@ def _conversation_summary_unlocked(path: Path) -> dict | None:
         cached = _summary_cache.get(path)
         if cached is not None and cached[0] == stamp:
             return dict(cached[1])
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if (not isinstance(data, dict) or not isinstance(data.get("id"), str)
+                or not data["id"].strip() or not isinstance(data.get("messages", []), list)
+                or any(data.get(field) is not None and not isinstance(data[field], str)
+                       for field in ("title", "updated_at", "created_at"))):
+            raise ValueError("Invalid conversation record")
         summary = {
             "id": data.get("id"),
             "title": data.get("title") or DEFAULT_TITLE,
@@ -1332,12 +1425,12 @@ def _conversation_summary_unlocked(path: Path) -> dict | None:
         else:
             _summary_cache.pop(path, None)
         return summary
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         _summary_cache.pop(path, None)
         return None
 
 
-def _list_conversations_unlocked(state: dict) -> list[dict]:
+def _list_conversations_unlocked(state: dict, *, errors: dict | None = None) -> list[dict]:
     global _summary_cache_root
 
     _ensure_dir()
@@ -1348,15 +1441,25 @@ def _list_conversations_unlocked(state: dict) -> list[dict]:
     memberships = state.get("memberships") or {}
     items: list[dict] = []
     present = set()
+    seen = set()
+    duplicates = set()
     for path in root.glob("*.json"):
         present.add(path)
         summary = _conversation_summary_unlocked(path)
         if summary is None:
             continue
+        if summary["id"] in seen:
+            duplicates.add(summary["id"])
+            continue
+        seen.add(summary["id"])
         summary["folder_id"] = memberships.get(str(summary.get("id") or ""))
         items.append(summary)
     for path in _summary_cache.keys() - present:
         _summary_cache.pop(path, None)
+    if duplicates:
+        items = [item for item in items if item["id"] not in duplicates]
+    if errors is not None and len(present) != len(items):
+        errors.update(snapshot_error="history_incomplete", unavailable_count=len(present) - len(items))
     items.sort(key=lambda c: c.get("updated_at") or "", reverse=True)
     return items
 
@@ -1366,7 +1469,7 @@ def list_conversations() -> list[dict]:
 
     with _store_lock():
         state = _load_folder_state_unlocked()
-        return _list_conversations_unlocked(state)
+        return _list_conversations_unlocked(state) if state is not None else []
 
 
 def list_folders() -> list[dict]:
@@ -1374,24 +1477,32 @@ def list_folders() -> list[dict]:
 
     with _store_lock():
         state = _load_folder_state_unlocked()
+        if state is None:
+            return []
         return [dict(folder) for folder in state.get("folders") or []]
 
 
 def conversation_snapshot() -> dict:
     """Return the versioned compatible conversations + folders snapshot."""
 
-    with _store_lock():
-        state = _load_folder_state_unlocked()
-        return {
-            "type": "conversations",
-            "version": CONVERSATIONS_SNAPSHOT_VERSION,
-            "snapshot_revision": int(state.get("revision") or 0),
-            "operation_id": str(state.get("last_operation_id") or ""),
-            "items": _list_conversations_unlocked(state),
-            "folders": [
-                dict(folder) for folder in state.get("folders") or []
-            ],
-        }
+    try:
+        with _store_lock():
+            state = _load_folder_state_unlocked()
+            if state is None:
+                return unavailable_conversation_snapshot()
+            errors = {}
+            items = _list_conversations_unlocked(state, errors=errors)
+            return {
+                "type": "conversations",
+                "version": CONVERSATIONS_SNAPSHOT_VERSION,
+                "snapshot_revision": int(state.get("revision") or 0),
+                "operation_id": str(state.get("last_operation_id") or ""),
+                "items": items,
+                "folders": [dict(folder) for folder in state.get("folders") or []],
+                **errors,
+            }
+    except OSError:
+        return unavailable_conversation_snapshot()
 
 
 def folder_for_conversation(conv_id: str) -> dict | None:
@@ -1401,6 +1512,8 @@ def folder_for_conversation(conv_id: str) -> dict | None:
         return None
     with _store_lock():
         state = _load_folder_state_unlocked()
+        if state is None:
+            return None
         folder_id = (state.get("memberships") or {}).get(conv_id)
         if not folder_id:
             return None
@@ -1421,6 +1534,8 @@ def conversation_ids_in_folder(folder_id: str) -> list[str]:
         return []
     with _store_lock():
         state = _load_folder_state_unlocked()
+        if state is None:
+            return []
         memberships = state.get("memberships") or {}
         existing_ids = {
             str(item.get("id") or "")
@@ -1447,16 +1562,20 @@ def apply_folder_mutation(message: dict) -> dict:
             msg.get("name", ""),
             operation_id=operation_id,
         )
+    if ((msg_type == "set_conversation_folder_state" and type(msg.get("collapsed")) is not bool)
+            or (msg_type == "set_conversation_folder_context"
+                and type(msg.get("allow_folder_context")) is not bool)):
+        return {"success": False, "error": "invalid_folder_flag", "operation_id": operation_id}
     if msg_type == "set_conversation_folder_state":
         return set_folder_collapsed(
             str(msg.get("folder_id") or ""),
-            bool(msg.get("collapsed", False)),
+            msg["collapsed"],
             operation_id=operation_id,
         )
     if msg_type == "set_conversation_folder_context":
         return set_folder_context_policy(
             str(msg.get("folder_id") or ""),
-            bool(msg.get("allow_folder_context", False)),
+            msg["allow_folder_context"],
             operation_id=operation_id,
         )
     if msg_type == "reorder_conversation_folders":
@@ -1480,6 +1599,7 @@ def apply_folder_mutation(message: dict) -> dict:
         return delete_folder_with_conversations(
             str(msg.get("folder_id") or ""),
             msg.get("expected_count"),
+            expected_ids=msg.get("expected_ids"),
             operation_id=operation_id,
         )
     return {
@@ -1637,6 +1757,8 @@ def create_conversation_in_folder(
     op_id = str(operation_id or "").strip()[:200] or f"op_{uuid.uuid4().hex}"
     with _store_lock():
         state = _load_folder_state_unlocked()
+        if state is None:
+            return _index_failure(op_id)
         for previous in state.get("recent_operations") or []:
             if previous.get("id") != op_id:
                 continue
@@ -1720,6 +1842,8 @@ def create_conversation_in_folder(
             except OSError:
                 pass
             current = _load_folder_state_unlocked()
+            if current is None:
+                return _index_failure(op_id)
             return _folder_receipt(
                 current,
                 operation_id=op_id,
@@ -1741,19 +1865,39 @@ def create_conversation_in_folder(
         )
 
 
+def _confirmed_count(value) -> int | None:
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value):
+        return int(value)
+    return None
+
+
+def _same_selection(candidates: list[tuple[str, Path]], expected_ids: list[str] | None) -> bool:
+    """New clients supply the identities they displayed. Order is irrelevant."""
+    if expected_ids is None:
+        return True  # Legacy clients supplied the count only.
+    return (
+        isinstance(expected_ids, list)
+        and len(expected_ids) == len(candidates)
+        and all(isinstance(item, str) for item in expected_ids)
+        and set(expected_ids) == {key for key, _ in candidates}
+    )
+
+
 def delete_folder_with_conversations(
     folder_id: str,
     expected_count,
     *,
     operation_id: str | None = None,
+    expected_ids: list[str] | None = None,
 ) -> dict:
     """Atomically delete one Project and every conversation assigned to it."""
 
     target = str(folder_id or "").strip()
     op_id = str(operation_id or "").strip()[:200] or f"op_{uuid.uuid4().hex}"
-    try:
-        expected = int(expected_count)
-    except (TypeError, ValueError):
+    expected = _confirmed_count(expected_count)
+    if expected is None:
         return {
             "success": False,
             "error": "invalid_expected_count",
@@ -1761,17 +1905,10 @@ def delete_folder_with_conversations(
             "revision": 0,
             "replayed": False,
         }
-    if isinstance(expected_count, bool) or expected < 0:
-        return {
-            "success": False,
-            "error": "invalid_expected_count",
-            "operation_id": op_id,
-            "revision": 0,
-            "replayed": False,
-        }
-
     with _store_lock():
         state = _load_folder_state_unlocked()
+        if state is None:
+            return _index_failure(op_id)
         for previous in state.get("recent_operations") or []:
             if previous.get("id") != op_id:
                 continue
@@ -1811,12 +1948,17 @@ def delete_folder_with_conversations(
             for conv_id, assigned in memberships.items()
             if str(assigned or "") == target
         }
-        candidates = sorted(
-            (conv_id, _path_for(conv_id))
-            for conv_id in assigned_ids
-            if _path_for(conv_id).is_file()
-        )
-        if len(candidates) != expected:
+        candidates = []
+        for conv_id in sorted(assigned_ids):
+            path, lookup_error = _deletion_path_unlocked(conv_id)
+            if path is not None:
+                candidates.append((conv_id, path))
+            elif lookup_error != "conversation_not_found":
+                return _folder_receipt(
+                    state, operation_id=op_id, replayed=False,
+                    result={"success": False, "error": lookup_error},
+                )
+        if len(candidates) != expected or not _same_selection(candidates, expected_ids):
             return _folder_receipt(
                 state,
                 operation_id=op_id,
@@ -1892,17 +2034,10 @@ def delete_folder_with_conversations(
             ]
             _write_folder_state_unlocked(state)
         except OSError:
-            for source, staged in reversed(moved):
-                try:
-                    os.replace(staged, source)
-                except OSError:
-                    pass
-            try:
-                (transaction / "manifest.json").unlink(missing_ok=True)
-                transaction.rmdir()
-            except OSError:
-                pass
+            _rollback_moves(transaction, moved)
             current = _load_folder_state_unlocked()
+            if current is None:
+                return _index_failure(op_id)
             return _folder_receipt(
                 current,
                 operation_id=op_id,
@@ -1910,12 +2045,8 @@ def delete_folder_with_conversations(
                 replayed=False,
             )
 
-        _remove_committed_chat_files(staged for _source, staged in moved)
-        try:
-            (transaction / "manifest.json").unlink(missing_ok=True)
-            transaction.rmdir()
-        except OSError:
-            pass
+        if _remove_committed_chat_files(staged for _source, staged in moved):
+            _finish_transaction(transaction)
         return _folder_receipt(
             state,
             operation_id=op_id,
@@ -1928,6 +2059,7 @@ def _delete_all_ungrouped_conversations(
     *,
     operation_id: str | None = None,
     expected_count: int | None = None,
+    expected_ids: list[str] | None = None,
 ) -> dict:
     """Atomically remove every ungrouped conversation and preserve folders.
 
@@ -1939,6 +2071,8 @@ def _delete_all_ungrouped_conversations(
     op_id = str(operation_id or "").strip()[:200] or f"op_{uuid.uuid4().hex}"
     with _store_lock():
         state = _load_folder_state_unlocked()
+        if state is None:
+            return _index_failure(op_id)
         for previous in state.get("recent_operations") or []:
             if previous.get("id") != op_id:
                 continue
@@ -1958,16 +2092,21 @@ def _delete_all_ungrouped_conversations(
 
         foldered_ids = set((state.get("memberships") or {}).keys())
         candidates: list[tuple[str, Path]] = []
+        seen = set()
         for path in CONVERSATIONS_DIR.glob("*.json"):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            conv_id = str(data.get("id") or "")
-            if conv_id and conv_id not in foldered_ids:
+            summary = _conversation_summary_unlocked(path)
+            if summary is None or summary["id"] in seen:
+                return _folder_receipt(
+                    state, operation_id=op_id, replayed=False,
+                    result={"success": False, "error": "history_incomplete"},
+                )
+            conv_id = summary["id"]
+            seen.add(conv_id)
+            if conv_id not in foldered_ids:
                 candidates.append((conv_id, path))
         candidates.sort(key=lambda item: item[0])
-        if expected_count is not None and len(candidates) != expected_count:
+        if ((expected_count is not None and len(candidates) != expected_count)
+                or not _same_selection(candidates, expected_ids)):
             return _folder_receipt(
                 state,
                 operation_id=op_id,
@@ -2027,29 +2166,19 @@ def _delete_all_ungrouped_conversations(
             ]
             _write_folder_state_unlocked(state)
         except OSError:
-            for source, target in reversed(moved):
-                try:
-                    os.replace(target, source)
-                except OSError:
-                    pass
-            try:
-                (trash / "manifest.json").unlink(missing_ok=True)
-                trash.rmdir()
-            except OSError:
-                pass
+            _rollback_moves(trash, moved)
+            current = _load_folder_state_unlocked()
+            if current is None:
+                return _index_failure(op_id)
             return _folder_receipt(
-                state,
+                current,
                 operation_id=op_id,
                 result={"success": False, "error": "bulk_delete_failed"},
                 replayed=False,
             )
 
-        _remove_committed_chat_files(target for _source, target in moved)
-        try:
-            (trash / "manifest.json").unlink(missing_ok=True)
-            trash.rmdir()
-        except OSError:
-            pass
+        if moved and _remove_committed_chat_files(target for _source, target in moved):
+            _finish_transaction(trash)
         return _folder_receipt(
             state,
             operation_id=op_id,
@@ -2071,12 +2200,12 @@ def delete_confirmed_ungrouped_conversations(
     expected_count: int,
     *,
     operation_id: str | None = None,
+    expected_ids: list[str] | None = None,
 ) -> dict:
     """Delete only when the canonical count still matches confirmation."""
 
-    try:
-        expected = max(0, int(expected_count))
-    except (TypeError, ValueError):
+    expected = _confirmed_count(expected_count)
+    if expected is None:
         return {
             "success": False,
             "error": "invalid_expected_count",
@@ -2087,6 +2216,7 @@ def delete_confirmed_ungrouped_conversations(
     return _delete_all_ungrouped_conversations(
         operation_id=operation_id,
         expected_count=expected,
+        expected_ids=expected_ids,
     )
 
 
@@ -2699,6 +2829,8 @@ def delete_conversation_with_receipt(
         op_id = f"op_{uuid.uuid4().hex}"
     with _store_lock():
         state = _load_folder_state_unlocked()
+        if state is None:
+            return _index_failure(op_id)
         path, lookup_error = _deletion_path_unlocked(stable_id)
         if path is None:
             return _folder_receipt(
@@ -2730,28 +2862,33 @@ def delete_conversation_with_receipt(
                 replayed=False,
             )
         memberships = state.get("memberships") or {}
-        staged = (
-            _folder_state_path().parent
-            / f"delete-{uuid.uuid4().hex}.json"
-        )
+        # A crash between moving a chat and publishing the new membership
+        # must be recoverable in the same way as a Project or bulk deletion.
+        transaction_id = f"single-delete-{uuid.uuid4().hex}"
+        transaction = _folder_state_path().parent / transaction_id
+        staged = transaction / path.name
+        moved = []
         try:
-            staged.parent.mkdir(parents=True, exist_ok=True)
+            transaction.mkdir(parents=True, exist_ok=False)
+            _write_atomic(transaction / "manifest.json", {
+                "operation_id": transaction_id, "kind": "delete_single", "files": [path.name],
+            })
             os.replace(path, staged)
+            moved.append((path, staged))
             memberships.pop(stable_id, None)
-            # This revision orders complete list snapshots, including an
-            # ungrouped single delete. Previously that common path left the
-            # revision unchanged, allowing Mobile to accept an older snapshot
-            # after it had reconciled a newer deletion event.
             state["revision"] = int(state.get("revision") or 0) + 1
             state["last_operation_id"] = op_id
+            state.setdefault("recent_operations", []).append({
+                "id": transaction_id, "kind": "delete_single",
+                "result": {"success": True, "deleted_ids": [stable_id]},
+            })
+            state["recent_operations"] = state["recent_operations"][-_RECENT_FOLDER_OPERATIONS:]
             _write_folder_state_unlocked(state)
         except OSError:
-            if staged.exists() and not path.exists():
-                try:
-                    os.replace(staged, path)
-                except OSError:
-                    pass
+            _rollback_moves(transaction, moved)
             current = _load_folder_state_unlocked()
+            if current is None:
+                return _index_failure(op_id)
             return _folder_receipt(
                 current,
                 operation_id=op_id,
@@ -2762,7 +2899,8 @@ def delete_conversation_with_receipt(
                 },
                 replayed=False,
             )
-        _remove_committed_chat_files((staged,))
+        if _remove_committed_chat_files((staged,)):
+            _finish_transaction(transaction)
         try:
             from osia.image_inputs import release_media_owner
 

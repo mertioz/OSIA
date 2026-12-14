@@ -199,10 +199,13 @@ def _format_time(ts: str | None, *, clock_12h: bool | None = None) -> str:
     if not ts:
         return ""
     try:
-        dt = datetime.fromisoformat(ts)
-        return dt.strftime("%d %b ") + timefmt.format_hm(dt.hour, dt.minute, clock_12h=clock_12h)
-    except (ValueError, TypeError):
-        return ts
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
+        day = QLocale(i18n.get_language()).toString(
+            QDate(dt.year, dt.month, dt.day), QLocale.FormatType.ShortFormat
+        )
+        return f"{day} · {timefmt.format_hm(dt.hour, dt.minute, clock_12h=clock_12h)}"
+    except (ValueError, TypeError, OSError, OverflowError, AttributeError):
+        return ""
 
 
 def _is_deleted(widget: QWidget | None) -> bool:
@@ -2675,6 +2678,7 @@ class _ConvRow(_PointerStyledButton):
         updated_at = _format_time(conv.get("updated_at"), clock_12h=clock_12h)
         self._metadata = f"{count} · {updated_at}" if updated_at else count
         self._subtitle_label = QLabel(self._metadata)
+        self._subtitle_label.setTextFormat(Qt.TextFormat.PlainText)
         self._subtitle_label.setObjectName("convSub")
         self._subtitle_label.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred,
@@ -2807,7 +2811,7 @@ class _FolderRow(_PointerStyledButton):
     rename_clicked = Signal(str, str)
     context_policy_changed = Signal(str, bool)
     reorder_clicked = Signal(str, int)
-    delete_clicked = Signal(str, int)
+    delete_clicked = Signal(str, int, object)
 
     def __init__(self, folder: dict, count: int, index: int, total: int):
         super().__init__()
@@ -2908,6 +2912,8 @@ class _FolderRow(_PointerStyledButton):
 
     def _confirm_delete(self) -> None:
         snapshot = conversations.conversation_snapshot()
+        if snapshot.get("snapshot_error"):
+            return
         folder = next(
             (
                 item
@@ -2918,11 +2924,12 @@ class _FolderRow(_PointerStyledButton):
         )
         if folder is None:
             return
-        count = sum(
-            1
+        member_ids = [
+            item["id"]
             for item in snapshot.get("items") or []
             if item.get("folder_id") == self._folder_id
-        )
+        ]
+        count = len(member_ids)
         confirm_key = (
             "conversations.delete_project_confirm_one"
             if count == 1
@@ -2947,7 +2954,7 @@ class _FolderRow(_PointerStyledButton):
         box.setDefaultButton(cancel_button)
         box.exec()
         if box.clickedButton() is delete_button:
-            self.delete_clicked.emit(self._folder_id, count)
+            self.delete_clicked.emit(self._folder_id, count, member_ids)
 
     def _prompt_rename(self) -> None:
         name, accepted = QInputDialog.getText(
@@ -3080,7 +3087,7 @@ class _ConversationsPanel(QWidget):
     delete_conversation = Signal(str)
     folder_mutation_requested = Signal(dict)
     snapshot_ready = Signal(object)
-    bulk_delete_ungrouped_requested = Signal(int)
+    bulk_delete_ungrouped_requested = Signal(int, object)
 
     def __init__(self):
         super().__init__()
@@ -3138,6 +3145,12 @@ class _ConversationsPanel(QWidget):
         self._delete_notice_timer = QTimer(self)
         self._delete_notice_timer.setSingleShot(True)
         self._delete_notice_timer.timeout.connect(self._delete_notice.hide)
+        self._history_notice = QLabel(self)
+        self._history_notice.setObjectName("chatNotice")
+        self._history_notice.setWordWrap(True)
+        self._history_notice.hide()
+        outer.addWidget(self._history_notice)
+        self._snapshot_error = ""
 
         scroll = self._scroll = QScrollArea()
         scroll.setObjectName("conversationScroll")
@@ -3211,7 +3224,13 @@ class _ConversationsPanel(QWidget):
             return
         self._active_id = conv_id
         if self._last_snapshot is None:
-            self.request_snapshot()
+            # An explicit selection on an already visible, unpopulated panel
+            # needs its active row immediately. Startup and navigation keep
+            # their deferred path and never duplicate an in-flight read.
+            if conv_id and self.isVisible() and not self._poll_in_flight:
+                self.refresh()
+            else:
+                self.request_snapshot()
             return
         # Selection only changes the previous and next rows. Looking through
         # every constructed row here makes conversation switching scale with
@@ -3359,15 +3378,14 @@ class _ConversationsPanel(QWidget):
         self._poll_in_flight = False
         if not self.isVisible():
             return
-        if snapshot is None:
-            if self._last_snapshot is None and self._empty_label is not None:
-                self._empty_label.setText(i18n.t("conversations.load_failed"))
+        if snapshot is None or snapshot.get("snapshot_error"):
+            self.refresh(snapshot=snapshot or conversations.unavailable_conversation_snapshot())
             return
         if int(snapshot.get("snapshot_revision") or 0) < int(
             (self._last_snapshot or {}).get("snapshot_revision") or 0
         ):
             return
-        if (self._snapshot_signature(snapshot) != self._last_signature
+        if (self._snapshot_error or self._snapshot_signature(snapshot) != self._last_signature
                 or getattr(self, "_row_clock_12h", None) != timefmt.use_12h()):
             self.refresh(snapshot=snapshot)
 
@@ -3410,11 +3428,14 @@ class _ConversationsPanel(QWidget):
             })
 
     def _confirm_bulk_delete(self) -> None:
+        if self._snapshot_error:
+            return
         snapshot = self.conversation_snapshot()
-        affected = sum(
-            1 for item in snapshot.get("items") or []
+        targets = [
+            item["id"] for item in snapshot.get("items") or []
             if not item.get("folder_id")
-        )
+        ]
+        affected = len(targets)
         if affected <= 0:
             QMessageBox.information(
                 self,
@@ -3433,7 +3454,7 @@ class _ConversationsPanel(QWidget):
             ),
         )
         if accepted and typed.strip() == phrase:
-            self.bulk_delete_ungrouped_requested.emit(affected)
+            self.bulk_delete_ungrouped_requested.emit(affected, targets)
 
     def _emit_folder_state(self, folder_id: str, collapsed: bool) -> None:
         self.folder_mutation_requested.emit({
@@ -3517,11 +3538,12 @@ class _ConversationsPanel(QWidget):
             "folder_id": folder_id,
         })
 
-    def _emit_delete_folder(self, folder_id: str, expected_count: int) -> None:
+    def _emit_delete_folder(self, folder_id: str, expected_count: int, expected_ids: list) -> None:
         self.folder_mutation_requested.emit({
             "action": "delete",
             "folder_id": folder_id,
             "expected_count": expected_count,
+            "expected_ids": expected_ids,
         })
 
     def _emit_folder_rename(self, folder_id: str, name: str) -> None:
@@ -3669,7 +3691,15 @@ class _ConversationsPanel(QWidget):
 
     def refresh(self, *, snapshot: dict | None = None) -> None:
         snapshot = snapshot or conversations.conversation_snapshot()
-        self._more_btn.setEnabled(True)
+        self._snapshot_error = str(snapshot.get("snapshot_error") or "")
+        self._more_btn.setEnabled(not self._snapshot_error)
+        self._history_notice.setVisible(bool(self._snapshot_error))
+        if self._snapshot_error:
+            self._history_notice.setText(i18n.t("conversations.incomplete"))
+            if self._last_snapshot is not None or not snapshot.get("items"):
+                if self._last_snapshot is None and self._empty_label is not None:
+                    self._empty_label.setText(i18n.t("conversations.load_failed"))
+                return
         if (
             self._last_snapshot is not None
             and int(snapshot.get("snapshot_revision") or 0)
@@ -8449,7 +8479,6 @@ class _SettingsPanel(QWidget):
             self._memory_entries_host.addWidget(empty)
         start = self._memory_entries_host.count() if append else 0
         self._memory_clock_12h = timefmt.use_12h()
-        self._memory_locale = QLocale(i18n.get_language())
         for entry in entries[start:self._memory_limit]:
             self._memory_entries_host.addWidget(self._build_memory_row(entry))
         self._schedule_settings_detail_extent()
@@ -8489,12 +8518,9 @@ class _SettingsPanel(QWidget):
         meta_bits = [i18n.t(f"settings.memory.{entry['type']}")]
         stamp = max(entry.get("last_used_at") or "", entry.get("updated_at") or "")
         try:
-            local = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone()
-            day = self._memory_locale.toString(
-                QDate(local.year, local.month, local.day), QLocale.FormatType.ShortFormat
-            )
-            clock = timefmt.format_hm(local.hour, local.minute, clock_12h=self._memory_clock_12h)
-            meta_bits.append(f"{day} · {clock}")
+            display_time = _format_time(stamp, clock_12h=self._memory_clock_12h)
+            if display_time:
+                meta_bits.append(display_time)
             if entry.get("expires_at"):
                 expiry = datetime.fromisoformat(entry["expires_at"].replace("Z", "+00:00"))
                 if expiry.astimezone() <= datetime.now().astimezone():
@@ -12366,7 +12392,7 @@ class MainPopup(QWidget):
     rename_conversation = Signal(str, str)
     delete_conversation = Signal(str)
     folder_mutation_requested = Signal(dict)
-    bulk_delete_ungrouped_requested = Signal(int)
+    bulk_delete_ungrouped_requested = Signal(int, object)
     model_changed = Signal(str, str)
     api_keys_saved = Signal(dict)
     chatgpt_status_changed = Signal(dict)
@@ -13320,6 +13346,10 @@ class MainPopup(QWidget):
 
     def show_conversation_delete_failed(self, error: str = "") -> None:
         key = {
+            "project_index_unavailable": "conversations.incomplete",
+            "history_incomplete": "conversations.incomplete",
+            "folder_count_changed": "conversations.selection_changed",
+            "ungrouped_count_changed": "conversations.selection_changed",
             "conversation_not_found": "conversations.delete_missing",
             "conversation_id_ambiguous": "conversations.delete_identity_conflict",
             "conversation_identity_mismatch": "conversations.delete_identity_conflict",

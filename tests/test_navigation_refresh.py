@@ -88,6 +88,13 @@ def test_hidden_initial_selection_and_language_change_do_not_load_history(monkey
         dispose(widget)
 
 
+def test_local_clock_and_date_are_used_without_rendering_malformed_metadata(monkeypatch):
+    monkeypatch.setattr(ui.i18n, "_current_lang", "fr")
+    assert ui._format_time("2026-12-14T14:30:00", clock_12h=False) == "14/12/2026 · 14:30"
+    assert ui._format_time("2026-12-14T14:30:00", clock_12h=True) == "14/12/2026 · 2:30 PM"
+    assert ui._format_time("<b>invalid</b>") == ""
+
+
 def test_one_rename_preserves_unrelated_rows_and_observes_clock_changes(panel, monkeypatch):
     widget, snapshot = panel
     before = dict(widget._row_widgets)
@@ -100,6 +107,21 @@ def test_one_rename_preserves_unrelated_rows_and_observes_clock_changes(panel, m
     widget._accept_polled_snapshot(deepcopy(snapshot))
     assert widget._row_clock_12h != previous
     assert ("PM" in widget._row_widgets["12"]._metadata) != previous
+
+
+def test_unreadable_project_index_cannot_erase_the_current_list(panel):
+    widget, snapshot = panel
+    selected = widget._row_widgets["4"]
+    widget.set_active("4")
+    widget._accept_polled_snapshot(ui.conversations.unavailable_conversation_snapshot())
+    assert widget._history_notice.isVisible()
+    assert not widget._more_btn.isEnabled()
+    assert widget._row_widgets["4"] is selected
+    widget._accept_polled_snapshot({**snapshot, "items": [], "snapshot_error": "history_incomplete"})
+    assert widget._row_widgets["4"] is selected
+    widget._accept_polled_snapshot(snapshot)
+    assert not widget._history_notice.isVisible() and widget._more_btn.isEnabled()
+    assert widget._row_widgets["4"] is selected
 
 
 @pytest.mark.parametrize("with_project", [True, False])

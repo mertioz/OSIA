@@ -972,7 +972,6 @@ async def _broadcast_conversations(exclude: "_OutboundChannel | None" = None) ->
     print(
         "[OSIA DeleteTrace] origin=server phase=list_snapshot "
         f"source=broadcast snapshot_revision={int(frame.get('snapshot_revision') or 0)} "
-        f"operation_id={str(frame.get('operation_id') or '')!r} "
         f"conversation_count={len(frame.get('items') or [])}",
         flush=True,
     )
@@ -1153,14 +1152,15 @@ async def _broadcast_canonical_conversation_change(
     async with _CONVERSATION_BROADCAST_LOCK:
         if action == "delete":
             snapshot = conversations.conversation_snapshot()
+            if snapshot.get("snapshot_error"):
+                await _broadcast_conversation_snapshot(snapshot, exclude=exclude)
+                return False
             if any(
                 str(item.get("id") or "") == str(conv_id)
                 for item in snapshot.get("items") or []
             ):
                 print(
                     "[OSIA DeleteTrace] origin=PC phase=notification_rejected "
-                    f"conversation_id={str(conv_id)!r} "
-                    f"operation_id={str(operation_id or '')!r} "
                     f"reason=canonical_id_still_present "
                     f"snapshot_revision={int(snapshot.get('snapshot_revision') or 0)}",
                     flush=True,
@@ -1182,8 +1182,6 @@ async def _broadcast_canonical_conversation_change(
             )
             print(
                 "[OSIA DeleteTrace] origin=PC phase=ack_queued "
-                f"conversation_id={str(conv_id)!r} "
-                f"operation_id={str(operation_id or '')!r} "
                 f"snapshot_revision={int(snapshot.get('snapshot_revision') or 0)} "
                 "success=true",
                 flush=True,
@@ -5874,6 +5872,9 @@ async def internal_conversation_changed(request: Request):
         )) if isinstance(raw_ids, list) else []
         if deleted_ids:
             snapshot = conversations.conversation_snapshot()
+            if snapshot.get("snapshot_error"):
+                await _broadcast_conversation_snapshot(snapshot)
+                return {"ok": False, "broadcast": False}
             present_ids = {
                 str(item.get("id") or "")
                 for item in snapshot.get("items") or []
@@ -5882,7 +5883,6 @@ async def internal_conversation_changed(request: Request):
             if missing:
                 print(
                     "[OSIA DeleteTrace] origin=PC phase=bulk_notification_rejected "
-                    f"operation_id={str(body.get('operation_id') or '')!r} "
                     f"requested_count={len(deleted_ids)} "
                     f"canonical_present_count={len(missing)} "
                     f"snapshot_revision={int(snapshot.get('snapshot_revision') or 0)}",
@@ -5908,7 +5908,6 @@ async def internal_conversation_changed(request: Request):
                         _WS_CLIENTS.discard(client)
                 print(
                     "[OSIA DeleteTrace] origin=PC phase=bulk_ack_queued "
-                    f"operation_id={str(body.get('operation_id') or '')!r} "
                     f"deleted_count={len(deleted_ids)} "
                     f"snapshot_revision={int(snapshot.get('snapshot_revision') or 0)} "
                     "success=true",
@@ -8026,8 +8025,8 @@ async def websocket_endpoint(ws: WebSocket):
         try:
             snapshot = conversations.conversation_snapshot()
         except Exception as e:
-            print(f"[OSIA Server] list_conversations() failed post-create: {e}")
-            snapshot = {"type": "conversations", "items": []}
+            print(f"[OSIA Server] post-create listing unavailable ({type(e).__name__})")
+            snapshot = conversations.unavailable_conversation_snapshot()
         await out.send_json(snapshot)
         return active_conv_id
 
@@ -8518,14 +8517,10 @@ async def websocket_endpoint(ws: WebSocket):
                     await ws.send_json({"type": "status", "content": "done"})
                     print("[WS] auth OK, sending: status/done")
                     try:
-                        snapshot = conversations.conversation_snapshot()
+                        snapshot = await asyncio.to_thread(conversations.conversation_snapshot)
                     except Exception as e:
-                        print(
-                            "[WS] list_conversations() failed during initial "
-                            f"send, falling back to empty list: {e!r}"
-                        )
-                        traceback.print_exc()
-                        snapshot = {"type": "conversations", "items": []}
+                        print(f"[WS] initial listing unavailable ({type(e).__name__})")
+                        snapshot = conversations.unavailable_conversation_snapshot()
                     await ws.send_json(snapshot)
                     items = snapshot.get("items") or []
                     print(
@@ -8767,14 +8762,14 @@ async def websocket_endpoint(ws: WebSocket):
 
             # --- Conversation management ---
             if msg_type == "list_conversations":
-                await out.send_json(conversations.conversation_snapshot())
+                await out.send_json(await asyncio.to_thread(conversations.conversation_snapshot))
                 continue
 
             if msg_type == "get_conversations":
                 # Compact id+title list for the mobile cron editor's "linked
                 # conversation" picker (WOR-24). list_conversations() is already
                 # sorted by updated_at descending; cap at the 50 most recent.
-                recent = conversations.list_conversations()[:50]
+                recent = (await asyncio.to_thread(conversations.list_conversations))[:50]
                 await out.send_json({
                     "type": "conversations_list",
                     "conversations": [
@@ -8787,7 +8782,7 @@ async def websocket_endpoint(ws: WebSocket):
             if msg_type == "get_conversation_snapshot":
                 # Project deletion confirmations on Mobile must use a freshly
                 # read PC-canonical count, never a Mobile-only cached count.
-                snapshot = conversations.conversation_snapshot()
+                snapshot = await asyncio.to_thread(conversations.conversation_snapshot)
                 snapshot["operation_id"] = str(msg.get("operation_id") or "")
                 await out.send_json(snapshot)
                 continue
@@ -8946,6 +8941,8 @@ async def websocket_endpoint(ws: WebSocket):
                     })
                 snapshot = conversations.conversation_snapshot()
                 snapshot["operation_id"] = result.get("operation_id", "")
+                if not result.get("success"):
+                    snapshot["mutation_error"] = result.get("error") or "update_failed"
                 await out.send_json(snapshot)
                 continue
 
@@ -8963,10 +8960,7 @@ async def websocket_endpoint(ws: WebSocket):
                     operation_id=str(conv.get("last_operation_id") or ""),
                     exclude=out,
                 )
-                print(
-                    f"[OSIA Server] New conversation: {active_conv_id} "
-                    f"(title={conv['title']!r})"
-                )
+                print("[OSIA Server] New conversation created")
                 await out.send_json({
                     "type": "active_conversation",
                     "id": conv["id"],
@@ -9106,8 +9100,6 @@ async def websocket_endpoint(ws: WebSocket):
                     operation_id = f"mobile_delete_{secrets.token_hex(16)}"
                 print(
                     "[OSIA DeleteTrace] origin=Mobile phase=canonical_start "
-                    f"conversation_id={conv_id!r} operation_id={operation_id!r} "
-                    f"persistence_location={str(conversations.CONVERSATIONS_DIR)!r} "
                     f"started_at_unix_ns={time.time_ns()}",
                     flush=True,
                 )
@@ -9139,10 +9131,8 @@ async def websocket_endpoint(ws: WebSocket):
                     }
                 print(
                     "[OSIA DeleteTrace] origin=Mobile phase=canonical_result "
-                    f"conversation_id={conv_id!r} operation_id={operation_id!r} "
                     f"success={ok} error={str(receipt.get('error') or '')!r} "
                     f"snapshot_revision={snapshot_revision} "
-                    f"persistence_location={str(conversations.CONVERSATIONS_DIR)!r} "
                     f"completed_at_unix_ns={time.time_ns()}",
                     flush=True,
                 )
@@ -9181,7 +9171,6 @@ async def websocket_endpoint(ws: WebSocket):
                 })
                 print(
                     "[OSIA DeleteTrace] origin=Mobile phase=ack_queued "
-                    f"conversation_id={conv_id!r} operation_id={operation_id!r} "
                     f"success={ok} snapshot_revision={snapshot_revision}",
                     flush=True,
                 )
@@ -9248,10 +9237,12 @@ async def websocket_endpoint(ws: WebSocket):
                     "mutation": msg_type,
                     **result,
                 })
+                snapshot = conversations.conversation_snapshot()
+                snapshot["operation_id"] = result.get("operation_id", "")
+                if not result.get("success"):
+                    snapshot["mutation_error"] = result.get("error") or "update_failed"
+                await out.send_json(snapshot)
                 if result.get("success"):
-                    snapshot = conversations.conversation_snapshot()
-                    snapshot["operation_id"] = result.get("operation_id", "")
-                    await out.send_json(snapshot)
                     await _broadcast_conversations(exclude=out)
                 continue
 
@@ -9307,6 +9298,8 @@ async def websocket_endpoint(ws: WebSocket):
                 })
                 snapshot = conversations.conversation_snapshot()
                 snapshot["operation_id"] = result.get("operation_id", "")
+                if not result.get("success"):
+                    snapshot["mutation_error"] = result.get("error") or "update_failed"
                 await out.send_json(snapshot)
                 if result.get("success"):
                     await _broadcast_conversations(exclude=out)
@@ -9335,6 +9328,7 @@ async def websocket_endpoint(ws: WebSocket):
                     conversations.delete_confirmed_ungrouped_conversations(
                         msg.get("expected_count"),
                         operation_id=str(msg.get("operation_id") or ""),
+                        expected_ids=msg.get("expected_ids"),
                     )
                 )
                 if busy_delete_ids:
