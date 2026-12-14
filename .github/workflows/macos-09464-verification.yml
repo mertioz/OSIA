@@ -1,0 +1,87 @@
+name: Check the exact OSIA 0.9.464 macOS archive on a second Mac
+on:
+  push:
+    branches: [codex/osia-0.9.464-mac-build]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ef78bc37669f6a8b80ef26a3a952e9004494f137
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49358645083
+          name: OSIA-macos-arm64
+          path: ${{ runner.temp }}/release
+      - name: Verify the exact archive and signed app
+        run: |
+          cd "$RUNNER_TEMP/release"
+          echo "ba7ecc47716a1e00ddeeda441b9c904fce6709445f50b764c8d10e1894ef1ec4  OSIA.tar.gz" | shasum -a 256 -c
+          test "$(python3 -c 'import json;print(json.load(open("portable-metadata.json"))["sourceCommit"])')" = ef78bc37669f6a8b80ef26a3a952e9004494f137
+          mkdir -p "$HOME/Applications/OSIA release QA"
+          tar -xzf OSIA.tar.gz -C "$HOME/Applications/OSIA release QA"
+          app="$HOME/Applications/OSIA release QA/OSIA.app"
+          codesign --verify --strict "$app"
+          test "$("$app/Contents/MacOS/OSIA" --version)" = 0.9.464
+          "$app/Contents/MacOS/OSIA" --doctor
+      - name: Exercise cold starts of Desktop and server and check login
+        run: |
+          app="$HOME/Applications/OSIA release QA/OSIA.app"
+          python3 - "$app/Contents/MacOS/OSIA" <<'PY'
+          import importlib.util, re, sys, time
+          from pathlib import Path
+          spec=importlib.util.spec_from_file_location('portable_check', 'packaging/portable/smoke.py')
+          module=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          original=module.wait_ready
+          def wait_ready(executable,child=None,log=None):
+              try:
+                  return original(executable,child,log)
+              except Exception:
+                  if log:
+                      for line in log.read_text('utf-8',errors='replace')[-10000:].splitlines():
+                          if not re.search('token|secret|bearer|password|api.key|credential',line,re.I):
+                              print(line[:280],flush=True)
+                  raise
+          module.wait_ready=wait_ready
+          for sequence in range(3):
+              if sequence:
+                  import socket, subprocess
+                  deadline=time.monotonic()+145
+                  while True:
+                      try:
+                          with socket.socket() as test:
+                              test.bind(('127.0.0.1',8765))
+                          break
+                      except OSError:
+                          if time.monotonic()>deadline:
+                              subprocess.run(['lsof','-nP','-iTCP:8765'])
+                              raise
+                          time.sleep(2)
+              print('Cold launch',sequence+1,flush=True)
+              module.smoke(Path(sys.argv[1]).resolve(strict=True),check_login=sequence==2)
+              time.sleep(3)
+          PY
+      - name: Show native crash frames on failure
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, time
+          time.sleep(4)
+          for f in (Path.home()/'Library/Logs/DiagnosticReports').glob('*.ips'):
+              if not f.name.lower().startswith(('python','osia')): continue
+              info=json.loads(f.read_text().split('\n',1)[1])
+              print(f.name,info.get('exception'),info.get('termination'))
+              for t in info.get('threads',[]):
+                  if t.get('triggered'):
+                      for frame in t.get('frames',[])[:35]:
+                          print(info['usedImages'][frame['imageIndex']].get('name'),frame.get('symbol'),frame.get('symbolLocation'))
+          PY
