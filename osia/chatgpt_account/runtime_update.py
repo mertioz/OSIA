@@ -36,7 +36,7 @@ from .app_server_client import (
 
 _REPOSITORY = "https://github.com/openai/codex"
 _LATEST_RELEASE = "https://api.github.com/repos/openai/codex/releases/latest"
-_DAY = 24 * 60 * 60
+_CHECK_INTERVAL_SECONDS = 30 * 60
 _MAX_ARCHIVE_SIZE = 512 * 1024**2
 _MAX_EXTRACTED_SIZE = 2 * 1024**3
 _LOG = logging.getLogger(__name__)
@@ -234,12 +234,20 @@ def _install_release(root: Path, release: _Release, stop: threading.Event) -> bo
         if not _verify_runtime(executable, release.version, scratch, stop) or stop.is_set():
             return False
         (package / _UPDATE_READY_FILE).touch(exist_ok=False)
-        try:
-            package.rename(destination)
-        except OSError:
-            if (destination / _UPDATE_READY_FILE).is_file():
-                return False
-            raise
+        # Windows can briefly hold files open after the compatibility probes
+        # exit. Retry only the atomic rename of this already verified package.
+        for delay in (0.1, 0.25, 0.5, 1.0, 2.0, None):
+            try:
+                package.rename(destination)
+                break
+            except OSError as exc:
+                if (destination / _UPDATE_READY_FILE).is_file():
+                    return False
+                if (delay is None or sys.platform != "win32" or destination.exists()
+                        or getattr(exc, "winerror", None) not in (5, 32, 33)):
+                    raise
+                if stop.wait(delay):
+                    return False
     return True
 
 
@@ -254,8 +262,9 @@ def _check_when_due(base: Path, target: str, stop: threading.Event) -> float:
         last_check = float(stamp.read_text(encoding="ascii"))
     except (FileNotFoundError, ValueError):
         last_check = 0.0
-    if math.isfinite(last_check) and 0 <= now - last_check < _DAY:
-        return _DAY - (now - last_check)
+    elapsed = now - last_check
+    if math.isfinite(elapsed) and 0 <= elapsed < _CHECK_INTERVAL_SECONDS:
+        return _CHECK_INTERVAL_SECONDS - elapsed
 
     with tempfile.NamedTemporaryFile(dir=root, delete=False, mode="w", encoding="ascii") as tmp:
         tmp.write(str(now))
@@ -266,17 +275,17 @@ def _check_when_due(base: Path, target: str, stop: threading.Event) -> float:
 
     release = _latest_release(target)
     if release is None or stop.is_set():
-        return _DAY
+        return _CHECK_INTERVAL_SECONDS
     candidate = _version_tuple(release.version)
     installed = _version_tuple(AppServerClient(base_dir=base).get_runtime_version() or "")
     if candidate >= CURRENT_RUNTIME_VERSION and (installed is None or candidate > installed):
         if _install_release(root, release, stop):
             _LOG.info("Codex %s verified and ready for the next OSIA launch", release.version)
-    return _DAY
+    return _CHECK_INTERVAL_SECONDS
 
 
 def start_runtime_update_worker() -> threading.Event:
-    """Start the desktop-owned daily check and return its nonblocking stop signal."""
+    """Check the managed runtime every 30 minutes while the desktop is running."""
     stop = threading.Event()
     target = _platform_target()
     if target is None or (not is_frozen() and os.environ.get("OSIA_CODEX_EXECUTABLE")):
@@ -285,12 +294,16 @@ def start_runtime_update_worker() -> threading.Event:
     def run() -> None:
         delay = 15.0
         while not stop.wait(delay):
-            delay = _DAY
+            started = time.monotonic()
+            delay = _CHECK_INTERVAL_SECONDS
             try:
                 if get_setting("chatgpt_account_feature_enabled", True):
                     delay = _check_when_due(_runtime_base_dir(), target, stop)
             except Exception as exc:
                 _LOG.warning("Codex background update failed (%s)", type(exc).__name__)
+            # The persisted timestamp records the start of the check. Include
+            # download and verification time in the interval while OSIA stays open.
+            delay = max(0.0, delay - (time.monotonic() - started))
 
     try:
         threading.Thread(target=run, name="osia-codex-update", daemon=True).start()

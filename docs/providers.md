@@ -100,3 +100,8 @@ runtime and native compaction. [app_server_client.py](../osia/chatgpt_account/ap
 owns that protocol and runtime compatibility; a generic API model entry does
 not set the account route's context window. Effective options and capacity
 depend on the selected model, not on a second documentation catalogue.
+
+With ChatGPT Account enabled, the desktop [checks for Codex runtime updates](../osia/chatgpt_account/runtime_update.py)
+every 30 minutes. Restarting OSIA preserves the time left until the next check.
+A verified runtime becomes active on the next launch. Opening the model picker
+refreshes the account list from the running runtime.

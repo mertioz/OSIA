@@ -5,6 +5,7 @@ import io
 import json
 import tarfile
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -110,12 +111,46 @@ def test_install_is_atomic_and_keeps_the_previous_runtime(monkeypatch, tmp_path,
         assert app_server.AppServerClient(base_dir=tmp_path)._resolve_runtime()[0] == previous
 
 
+@pytest.mark.parametrize("fault", ["transient", "cancel", "different_error", "persistent"])
+def test_windows_busy_package_retries_only_the_verified_rename(monkeypatch, tmp_path, fault):
+    data = _archive_bytes()
+    release = updater._Release(VERSION, TARGET, URL, hashlib.sha256(data).hexdigest(), len(data))
+    calls = []
+    monkeypatch.setattr(updater, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(updater, "_open_release_url", lambda _: calls.append("download") or io.BytesIO(data))
+    monkeypatch.setattr(updater, "_verify_runtime", lambda *_: calls.append("verify") or True)
+    stop = threading.Event()
+    monkeypatch.setattr(stop, "wait", lambda seconds: calls.append("wait") or fault == "cancel")
+    rename = type(tmp_path).rename
+
+    def busy(package, destination):
+        assert (package / app_server._UPDATE_READY_FILE).is_file()
+        calls.append("rename")
+        if fault == "transient" and calls.count("rename") == 2:
+            return rename(package, destination)
+        error = PermissionError("test lock")
+        error.winerror = 87 if fault == "different_error" else 5
+        raise error
+
+    monkeypatch.setattr(type(tmp_path), "rename", busy)
+    if fault in {"persistent", "different_error"}:
+        with pytest.raises(PermissionError):
+            updater._install_release(tmp_path, release, stop)
+        assert ("wait" in calls) == (fault == "persistent")
+    else:
+        assert updater._install_release(tmp_path, release, stop) is (fault == "transient")
+        assert calls.count("wait") == 1
+    assert calls.count("download") == calls.count("verify") == 1
+    assert (tmp_path / VERSION).exists() is (fault == "transient")
+    assert not list(tmp_path.glob(".download-*"))
+
+
 @pytest.mark.parametrize("installed,expected", [
     ("codex-cli 0.156.1", True),
     (f"codex-cli {VERSION}", False),
     ("codex-cli 0.168.0", False),
 ])
-def test_daily_check_survives_reopening_and_never_downgrades(monkeypatch, tmp_path, installed, expected):
+def test_half_hour_check_survives_reopening_and_never_downgrades(monkeypatch, tmp_path, installed, expected):
     requests = []
     installs = []
     now = [1_000_000.0]
@@ -129,11 +164,43 @@ def test_daily_check_survives_reopening_and_never_downgrades(monkeypatch, tmp_pa
     monkeypatch.setattr(updater, "_latest_release", latest)
     monkeypatch.setattr(updater.AppServerClient, "get_runtime_version", lambda _: installed)
     monkeypatch.setattr(updater, "_install_release", lambda *args: installs.append(args) or True)
-    assert updater._check_when_due(tmp_path, TARGET, threading.Event()) == updater._DAY
-    now[0] += 100
-    assert updater._check_when_due(tmp_path, TARGET, threading.Event()) == updater._DAY - 100
+    assert updater._check_when_due(tmp_path, TARGET, threading.Event()) == 1800
+    now[0] += 1799
+    assert updater._check_when_due(tmp_path, TARGET, threading.Event()) == 1
     assert requests == [TARGET]
     assert len(installs) == int(expected)
-    now[0] += updater._DAY - 100
+    now[0] += 1
     updater._check_when_due(tmp_path, TARGET, threading.Event())
     assert requests == [TARGET, TARGET]
+
+
+def test_worker_counts_failed_and_successful_check_time_between_starts(monkeypatch, tmp_path):
+    now = [1_000_000.0]
+    waits, starts = [], []
+
+    def wait(seconds):
+        waits.append(seconds)
+        now[0] += seconds
+        return len(waits) == 3
+
+    def latest(target):
+        starts.append(now[0])
+        now[0] += 12
+        if len(starts) == 1:
+            raise TimeoutError()
+        return None
+
+    stop = SimpleNamespace(wait=wait, is_set=lambda: False)
+    monkeypatch.setattr(updater, "threading", SimpleNamespace(
+        Event=lambda: stop, Thread=lambda *, target, **kw: SimpleNamespace(start=target),
+    ))
+    monkeypatch.setattr(updater, "time", SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0]))
+    monkeypatch.setattr(updater, "is_frozen", lambda: True)
+    monkeypatch.setattr(updater, "_platform_target", lambda: TARGET)
+    monkeypatch.setattr(updater, "_runtime_base_dir", lambda: tmp_path)
+    monkeypatch.setattr(updater, "get_setting", lambda *_: True)
+    monkeypatch.setattr(updater, "_latest_release", latest)
+
+    assert updater.start_runtime_update_worker() is stop
+    assert waits == [15, 1788, 1788]
+    assert starts == [1_000_015, 1_001_815]
