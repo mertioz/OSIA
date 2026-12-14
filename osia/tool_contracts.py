@@ -773,7 +773,7 @@ def _build_static_specs() -> tuple[ToolSpec, ...]:
               }, required=("name", "description", "instructions")), PL, N, NC,
               preconditions=("user_selected_skillcreator",), progress=effect,
               real=local_real, verified=True, observability=ObservabilityPolicy.PRIVATE_METADATA_ONLY),
-        _spec("save_memory", "Persist one validated local memory", _object({
+        _spec("save_memory", 'Save local memory. Claim that memory was saved only after {"ok":true}.', _object({
             "type": _string(enum=("route", "preference", "fact", "workflow", "contact", "shortcut"), maximum=32),
             "category": _string(enum=("app", "site", "deep_link", "folder", "file", "game", "user", "workflow", "contact", "other"), maximum=32),
             "key": _string(maximum=240), "title": _string(maximum=240),

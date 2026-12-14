@@ -54,6 +54,10 @@ _CURRENT_TERMINALITY_CONTROLLER = contextvars.ContextVar(
     "osia_terminality_controller", default=None,
 )
 
+_CURRENT_WRITE_RECEIPTS = contextvars.ContextVar(
+    "osia_write_receipts", default=None,
+)
+
 _CURRENT_CONVERSATION_ID = contextvars.ContextVar(
     "osia_current_conversation_id",
     default=None,
@@ -12780,6 +12784,9 @@ class OSIAAgent:
         turn_tool_argument_diagnostic = None
         # Preserve parser/protocol diagnostics across provider segments.
         turn_guard = _AntiLoopGuard(lang=self.lang)
+        # Review segments belong to this same turn. Only carry confirmed
+        # operation names, never a request, tool payload or user data.
+        write_receipts: set[str] = set()
         while True:
             provider_route = f"{self.provider}:{self.model}"
             invocation_id = controller.begin_invocation(
@@ -12827,6 +12834,7 @@ class OSIAAgent:
             )
             buffered_callback = None
             controller_token = _CURRENT_TERMINALITY_CONTROLLER.set(controller)
+            receipts_token = _CURRENT_WRITE_RECEIPTS.set(write_receipts)
             try:
                 candidate = self.run(
                     segment_input,
@@ -12903,6 +12911,7 @@ class OSIAAgent:
                     )
                     raise
             finally:
+                _CURRENT_WRITE_RECEIPTS.reset(receipts_token)
                 _CURRENT_TERMINALITY_CONTROLLER.reset(controller_token)
                 self._resume_unknown_effect = previous_unknown_barrier
 
@@ -13276,11 +13285,6 @@ class OSIAAgent:
         from osia.slash_commands import chat_command_scope
         from osia.utils.key_chain import task_scope
 
-        tool_attempt_metadata = self._tool_attempt_metadata
-        canonical_chat_receipt_turn = bool(
-            isinstance(tool_attempt_metadata, dict)
-            and str(tool_attempt_metadata.get("owner_scope") or "chat") == "chat"
-        )
         self.last_run_diagnostic = None
         self.last_tool_argument_diagnostic = None
         self.last_execution_strategy_snapshot = None
@@ -13337,10 +13341,6 @@ class OSIAAgent:
         def _run_scoped():
             from osia import desktop_scene as _desktop_scene
 
-            inherited_strategy = (
-                _execution_strategy.current_execution_strategy()
-                or self._terminality_strategy
-            )
             desktop_tokens = _desktop_scene.begin_desktop_turn()
             model_route_token = _desktop_scene.bind_effective_model(
                 self.provider, self.model,
@@ -13372,35 +13372,23 @@ class OSIAAgent:
                         or getattr(self.turn_context, "turn_ref", "")
                         or "turn_" + self._document_scope_id[:24]
                     ),
-                ), task_scope():
-                    with _execution_strategy.execution_strategy_scope(
+                ), task_scope(), _execution_strategy.execution_strategy_scope(
+                    user_input, enabled=False,
+                ):
+                    # The CLI and other direct callers use the same selected
+                    # model even without a durable turn. Never infer additional
+                    # objectives (e.g. executing a workflow being remembered).
+                    return self._run_turn(
                         user_input,
-                        tuple(_active_chat_tool_names()),
-                        strategy=inherited_strategy,
-                        # A durable chat receipt turn is canonical even when it
-                        # enters through this compatibility run() wrapper. Do not
-                        # let legacy strategy state compete with its tool receipts.
-                        enabled=(
-                            self._terminality_controller is None
-                            and not canonical_chat_receipt_turn
-                        ),
-                    ) as active_strategy:
-                        try:
-                            return self._run_turn(
-                                user_input,
-                                max_tool_rounds=max_tool_rounds,
-                                on_sentence=on_sentence,
-                                history=history,
-                                max_tokens=max_tokens,
-                                on_first_token=on_first_token,
-                                current_conversation_id=current_conversation_id,
-                                canonical_output=canonical_output,
-                                turn_guard=turn_guard,
-                            )
-                        finally:
-                            self.last_execution_strategy_snapshot = (
-                                active_strategy.snapshot() if active_strategy is not None else None
-                            )
+                        max_tool_rounds=max_tool_rounds,
+                        on_sentence=on_sentence,
+                        history=history,
+                        max_tokens=max_tokens,
+                        on_first_token=on_first_token,
+                        current_conversation_id=current_conversation_id,
+                        canonical_output=canonical_output,
+                        turn_guard=turn_guard,
+                    )
             finally:
                 _desktop_scene.end_desktop_turn(desktop_tokens)
                 _desktop_scene.reset_effective_model(model_route_token)
@@ -13596,9 +13584,13 @@ class OSIAAgent:
         from osia import memory_runtime as _memory_runtime
         from osia import scheduled_tasks as _scheduled_tasks
 
+        # A continuation contains tool output, paths and internal review
+        # instructions. None of those constitute new user input for recall,
+        # personalization or attribution of an explicit memory request.
+        original_request = controller.objective if controller is not None else user_text
         memory_store = getattr(self, "_memory_store", None)
         memory_context = _memory_runtime.build_memory_context(
-            user_text,
+            original_request,
             store=memory_store,
         )
         if memory_context:
@@ -13632,7 +13624,7 @@ class OSIAAgent:
                     # Learning is an optional projection. Corrupt or missing
                     # learning state must never block canonical Chat execution.
                     pass
-                learning_context = learning_engine.context_for_request(user_text)
+                learning_context = learning_engine.context_for_request(original_request)
             except Exception:
                 learning_context = ""
         if learning_context:
@@ -13715,57 +13707,8 @@ class OSIAAgent:
                 user_message["_execution_continuation"] = True
         self.messages.append(user_message)
 
-        # ── Task-hierarchy routing (Bloc 3) ──────────────────────────────
-        # Classify this turn and, if a fallback chain is configured for the
-        # task category, switch to the top of the chain. The manually selected
-        # model is kept as the ultimate fallback, so an exhausted or
-        # unconfigured chain degrades cleanly to today's behavior. The except
-        # block below advances ``route_idx`` on technical/API errors only.
-        _default_route = (self.provider, self.model)
-        # Master switch: only classify the task and route through a chain when
-        # automatic task routing is enabled. When disabled, the manually
-        # selected model is always used (the configured chains are ignored).
-        from osia.config import get_setting as _get_setting
-        from osia.image_inputs import has_image_content as _has_image_content
-
-        native_image_turn = _has_image_content(user_input)
-        _hierarchy_enabled = (
-            bool(_get_setting("ai_hierarchy_enabled", False))
-            and not bool(getattr(self, "_disable_hierarchy_for_turn", False))
-            and not native_image_turn
-        )
-        if _hierarchy_enabled:
-            _route_category, route_candidates = self._resolve_route(user_text)
-        else:
-            _route_category, route_candidates = (None, [])
-        route_idx = 0
-        if route_candidates:
-            if (_default_route not in route_candidates
-                    and (None, self.model) not in route_candidates):
-                route_candidates.append(_default_route)
-            first_provider, first_model = route_candidates[0]
-            try:
-                self.set_model(first_model, provider=first_provider)
-                route_idx = 0
-            except Exception as _route_err:
-                # set_model failed (e.g. missing key): the MANUAL model is
-                # still loaded. Point route_idx at it so the except-block
-                # fallback names the right model and never re-runs it.
-                print(f"[ROUTER] could not select {self._fmt_route(route_candidates[0])} "
-                      f"({_route_err}); keeping {self._fmt_route(_default_route)}")
-                try:
-                    route_idx = route_candidates.index(_default_route)
-                except ValueError:
-                    route_idx = 0
-            print(f"[ROUTER] task={_route_category}, "
-                  f"trying {self._fmt_route(route_candidates[route_idx])}")
-        elif _hierarchy_enabled:
-            print(f"[ROUTER] task={_route_category}, no hierarchy configured — "
-                  f"using selected model {self._fmt_route(_default_route)}")
-        else:
-            print(f"[ROUTER] automatic task routing disabled — "
-                  f"using selected model {self._fmt_route(_default_route)}")
-
+        # Legacy profile routing preferences cannot replace the selected
+        # model, including on direct calls without a durable Chat binding.
         if (self.provider == "chatgpt_account"
                 and hasattr(self.client, "set_conversation_id")):
             self.client.set_conversation_id(current_conversation_id)
@@ -13834,11 +13777,9 @@ class OSIAAgent:
         # primitive, unknown tool) must still terminate as a typed unfinished
         # state instead of passing as plain prose.
         tool_unavailability_refusal = False
-        memory_save_tool_seen = False
-        memory_save_tool_succeeded = False
-        memory_request_retry_used = False
-        memory_claim_retry_used = False
-        scheduled_task_tool_succeeded = False
+        write_receipts = _CURRENT_WRITE_RECEIPTS.get()
+        if write_receipts is None:
+            write_receipts = set()
         scheduled_task_claim_retry_used = False
         argument_repair_used = False
         argument_repair_active = False
@@ -14196,8 +14137,7 @@ class OSIAAgent:
 
                 # API key fallback: a rate-limit (429) or auth (401/403) failure
                 # is retried with the NEXT key in this provider's
-                # api_key_fallbacks chain BEFORE the AI Task Hierarchy advances
-                # to a different model. Same model/provider/endpoint — only the
+                # api_key_fallbacks chain. Same model/provider/endpoint — only the
                 # key changes. Skipped once sentences were streamed (re-running
                 # would re-speak the reply's opening).
                 if status in (429, 401, 403) and not _already_streamed:
@@ -14209,22 +14149,6 @@ class OSIAAgent:
                               f"trying key{_next_key_pos}")
                         continue
 
-                if (route_idx + 1 < len(route_candidates)
-                        and self._is_technical_error(e, status)
-                        and not _already_streamed):
-                    prev = route_candidates[route_idx]
-                    nxt = route_candidates[route_idx + 1]
-                    try:
-                        self.set_model(nxt[1], provider=nxt[0])
-                    except Exception as switch_err:
-                        print(f"[ROUTER] cannot switch to {self._fmt_route(nxt)} "
-                              f"({switch_err})")
-                        raise
-                    route_idx += 1
-                    print(f"[ROUTER] {self._fmt_route(prev)} failed "
-                          f"({self._technical_error_reason(e, status)}), "
-                          f"falling back to {self._fmt_route(nxt)}")
-                    continue
                 if (status == 408
                         or isinstance(e, TimeoutError)
                         or "timeout" in type(e).__name__.lower()):
@@ -14642,7 +14566,10 @@ class OSIAAgent:
                         argument_repair_active = False
                     attempted_model_kwargs = dict(kwargs)
                     strategy_decision = None
-                    if self._terminality_controller is None:
+                    if (
+                        self._terminality_controller is None
+                        and _execution_strategy.current_execution_strategy() is not None
+                    ):
                         if (
                             self._continuation_resume_selected
                             and isinstance(self._unfinished_execution, dict)
@@ -14742,7 +14669,7 @@ class OSIAAgent:
                     elif tool_name == "save_memory":
                         token = _memory_runtime.set_save_memory_context(
                             store=memory_store,
-                            user_text=user_text,
+                            user_text=original_request,
                         )
                         try:
                             execution_record = _execute_tool_with_policy(
@@ -14759,11 +14686,14 @@ class OSIAAgent:
                             _memory_runtime.reset_save_memory_context(token)
                         result = execution_record.result
                         is_error = execution_record.is_error
-                        memory_save_tool_seen = True
                         save_result = _memory_runtime.parse_save_memory_tool_result(result)
                         if save_result is not None:
-                            if save_result.get("ok") is True:
-                                memory_save_tool_succeeded = True
+                            if (
+                                save_result.get("ok") is True and not is_error
+                                and execution_record.dispatched
+                                and execution_record.outcome == ExecutionOutcome.SUCCESS_VERIFIED
+                            ):
+                                write_receipts.add("save_memory")
                             elif save_result.get("ok") is False:
                                 is_error = True
                     elif tool_name in _SCHEDULED_TASK_TOOL_NAMES:
@@ -14795,10 +14725,12 @@ class OSIAAgent:
                         )
                         if scheduled_result is not None:
                             if (
-                                scheduled_result.get("ok") is True
+                                scheduled_result.get("ok") is True and not is_error
+                                and execution_record.dispatched
+                                and execution_record.outcome == ExecutionOutcome.SUCCESS_VERIFIED
                                 and tool_name != "list_scheduled_tasks"
                             ):
-                                scheduled_task_tool_succeeded = True
+                                write_receipts.add("scheduled_task")
                             elif scheduled_result.get("ok") is False:
                                 is_error = True
                     else:
@@ -14921,7 +14853,7 @@ class OSIAAgent:
                         # The Scheduled facade already fails closed before any
                         # gated dispatch; outcome persistence cannot broaden it.
                         pass
-                    if self._terminality_controller is None:
+                    if self._terminality_controller is None and strategy_decision is not None:
                         _execution_strategy.record_tool_outcome(
                             tool_name,
                             strategy_decision,
@@ -15585,67 +15517,37 @@ class OSIAAgent:
                 )
 
             if (
-                not memory_save_tool_succeeded
+                "save_memory" not in write_receipts
                 and _memory_runtime.claims_memory_saved(content)
             ):
                 print(
                     "[WARN] Model claimed memory save without save_memory ok=true."
                 )
-                if not memory_claim_retry_used:
-                    memory_claim_retry_used = True
-                    self.messages.append({
-                        "role": "assistant",
-                        "_internal": True,
-                        "_memory_context": True,
-                        "content": content,
-                    })
-                    self.messages.append({
-                        "role": "user",
-                        "_internal": True,
-                        "_memory_context": True,
+                # Keep the latest correction together without accumulating
+                # repeated drafts or replacing the answer with UI-localized text.
+                if self.messages and self.messages[-1].get("_memory_correction"):
+                    del self.messages[-2:]
+                self.messages.extend([
+                    {
+                        "role": "assistant", "_internal": True,
+                        "_memory_context": True, "content": content,
+                    },
+                    {
+                        "role": "user", "_internal": True,
+                        "_memory_context": True, "_memory_correction": True,
                         "content": (
                             "No save_memory tool result with ok=true exists for "
-                            "this turn, so no local OSIA memory was saved. Do not "
-                            "claim that anything was remembered, saved, stored, "
-                            "registered, or added to memory. If the current user "
-                            "message should be saved, call save_memory now; if "
-                            "not, answer plainly that it was not saved."
+                            "this turn. Do not claim that a memory was saved. "
+                            "Use the original request and the available results. "
+                            "If appropriate, call save_memory or explain what actually happened."
                         ),
-                    })
-                    continue
-                content = _memory_runtime.memory_not_saved_response(self.lang)
-
-            if (
-                not memory_save_tool_seen
-                and not any_tool_executed
-                and _memory_runtime.looks_like_memory_request(user_text)
-            ):
-                if not memory_request_retry_used:
-                    memory_request_retry_used = True
-                    self.messages.append({
-                        "role": "assistant",
-                        "_internal": True,
-                        "_memory_context": True,
-                        "content": content,
-                    })
-                    self.messages.append({
-                        "role": "user",
-                        "_internal": True,
-                        "_memory_context": True,
-                        "content": (
-                            "The current user message appears to ask OSIA to "
-                            "remember or store information. Local memory is only "
-                            "real if save_memory is called and returns ok=true. "
-                            "If the information should be saved, call save_memory "
-                            "now. If it should not be saved, answer without "
-                            "claiming that it was saved."
-                        ),
-                    })
-                    continue
+                    },
+                ])
+                continue
 
             if (
                 scheduled_execution is None
-                and not scheduled_task_tool_succeeded
+                and "scheduled_task" not in write_receipts
                 and _scheduled_tasks.claims_scheduled_task_saved(content)
             ):
                 print(
@@ -15664,7 +15566,7 @@ class OSIAAgent:
                         "_internal": True,
                         "content": (
                             "There is no confirmed OSIA scheduled-task change "
-                            "in this segment. A list result alone does not "
+                            "in this turn. A list result alone does not "
                             "establish a change. Check the original request "
                             "and the available results before reporting what "
                             "happened or deciding on further action."

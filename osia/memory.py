@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Local persistent memory store for OSIA.
 
-Phase A is intentionally storage-only: no agent, UI, server, or mobile wiring.
-The default store lives at ``CONFIG_DIR / "memory.json"`` and can be overridden
-in tests by passing an explicit path to :class:`MemoryStore`.
+The desktop, Chat and paired server share one versioned file. Readers check
+the current revision and writers serialize the entire read/modify/write.
 """
 
 from __future__ import annotations
@@ -13,17 +12,18 @@ import json
 import math
 import os
 import re
-import stat
-import sys
 import threading
+import unicodedata
 import uuid
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable
 
-from osia.config import CONFIG_DIR as _CONFIG_DIR
+from osia.config import CONFIG_DIR as _CONFIG_DIR, _write_profile_object, profile_file_lock
 
 
 SCHEMA_VERSION = 1
@@ -107,14 +107,6 @@ _SECRET_FIELD_RE = re.compile(
     r"clientSecret|password|secret)$"
 )
 _ENTROPY_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{48,}")
-_SKIP_SECRET_KEYS = frozenset({
-    "id",
-    "created_at",
-    "updated_at",
-    "last_used_at",
-    "expires_at",
-    "schema_version",
-})
 
 
 class MemoryError(Exception):
@@ -127,6 +119,25 @@ class MemoryValidationError(MemoryError, ValueError):
 
 class MemorySecretError(MemoryValidationError):
     """Raised when an entry appears to contain a secret or token."""
+
+
+class MemoryConflictError(MemoryError):
+    """The record changed after the editor loaded it."""
+
+
+def _fold_search(text: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFKD", text.casefold())
+        if not unicodedata.combining(c)
+    )
+
+
+def _timestamp(value: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 @dataclass
@@ -156,13 +167,36 @@ class MemoryEntry:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @cached_property
+    def search_fields(self) -> tuple[str, str, str]:
+        # Only index actual content. JSON wrapper names such as "data" or
+        # "kind" otherwise match every entry, including unrelated facts.
+        data = self.value["data"]
+        if not isinstance(data, str):
+            data = json.dumps(data, ensure_ascii=False)
+        return (
+            _fold_search(self.key),
+            _fold_search(self.title),
+            _fold_search(" ".join([self.type, self.category, *self.tags, data])),
+        )
 
-def _now_utc() -> str:
-    return (
-        datetime.now(timezone.utc)
-        .isoformat(timespec="microseconds")
-        .replace("+00:00", "Z")
-    )
+    def active_at(self, now: datetime) -> bool:
+        if not self.expires_at:
+            return True
+        expiry = _timestamp(self.expires_at)
+        return expiry is not None and expiry > now
+
+    @cached_property
+    def short_terms(self) -> frozenset[str]:
+        return frozenset(re.findall(r"\b\w{1,2}\b", " ".join(self.search_fields)))
+
+
+def _now_utc(previous: str = "") -> str:
+    now = datetime.now(timezone.utc)
+    prior = _timestamp(previous) if previous else None
+    if prior and now <= prior:
+        now = prior.astimezone(timezone.utc) + timedelta(microseconds=1)
+    return now.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def _strip_text(value: Any) -> str:
@@ -199,7 +233,7 @@ def _clamp_confidence(value: Any) -> float:
 
 def _jsonable_copy(value: Any, field_name: str) -> Any:
     try:
-        json.dumps(value, ensure_ascii=False)
+        json.dumps(value, ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise MemoryValidationError(f"{field_name} must be JSON serializable") from exc
     return copy.deepcopy(value)
@@ -215,23 +249,21 @@ def _has_required_data(value: Any) -> bool:
     return True
 
 
-def _flatten_secret_text(value: Any, *, parent_key: str = "") -> list[str]:
+def _flatten_secret_text(value: Any) -> list[str]:
     if isinstance(value, dict):
         texts: list[str] = []
         for raw_key, raw_value in value.items():
             key = str(raw_key)
-            if key in _SKIP_SECRET_KEYS:
-                continue
             if _SECRET_FIELD_RE.search(key) and _has_required_data(raw_value):
                 raise MemorySecretError(
                     f"memory entry contains secret-like field: {key}"
                 )
-            texts.extend(_flatten_secret_text(raw_value, parent_key=key))
+            texts.extend(_flatten_secret_text(raw_value))
         return texts
     if isinstance(value, (list, tuple, set)):
         texts = []
         for item in value:
-            texts.extend(_flatten_secret_text(item, parent_key=parent_key))
+            texts.extend(_flatten_secret_text(item))
         return texts
     if isinstance(value, str):
         return [value]
@@ -302,7 +334,7 @@ def validate_entry(
     if existing_data is not None and not isinstance(existing_data, dict):
         existing_data = None
 
-    now = _now_utc()
+    now = _now_utc(_strip_text((existing_data or {}).get("updated_at")))
     entry_id = _strip_text(raw.get("id"))
     if not entry_id:
         entry_id = f"mem_{uuid.uuid4().hex}"
@@ -384,48 +416,86 @@ class MemoryStore:
         self._entries: dict[str, MemoryEntry] = {}
         self._updated_at = _now_utc()
         self._loaded = False
+        self._revision = None
+        self._writing = False
+        self._notification = None
+
+    def _file_revision(self):
+        try:
+            st = self.path.stat()
+        except FileNotFoundError:
+            return None
+        return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+    @contextmanager
+    def transaction(self):
+        """Keep lookups, policy checks and the corresponding write together."""
+        notification = None
+        try:
+            with self._lock:
+                if self._writing:
+                    yield
+                    return
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with profile_file_lock(self.path):
+                    self._writing = True
+                    try:
+                        self._ensure_loaded()
+                        yield
+                    finally:
+                        self._writing = False
+                        notification, self._notification = self._notification, None
+        finally:
+            # A subscriber may open the store or start another transaction.
+            if notification is not None:
+                _notify_memory_changed(notification)
 
     def load(self) -> dict[str, Any]:
-        """Load the store, recovering from a valid backup when possible."""
-
+        """Read a fresh snapshot without treating access errors as corruption."""
         with self._lock:
-            if not self.path.exists():
-                self._entries = {}
-                self._updated_at = _now_utc()
-                self._loaded = True
-                return self.export_snapshot()
-            try:
-                snapshot = self._read_snapshot(self.path)
-                self._apply_snapshot(snapshot)
-            except Exception:
-                snapshot = self._recover_from_corruption()
-                self._apply_snapshot(snapshot)
-            self._loaded = True
+            self._loaded = False
             return self.export_snapshot()
 
     def save(self) -> None:
-        """Persist the current snapshot atomically and refresh the backup."""
+        """Refresh the backup without overwriting another process's changes."""
+        with self.transaction():
+            self._commit(self._entries)
 
-        with self._lock:
-            self._ensure_loaded()
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self._updated_at = _now_utc()
-            snapshot = self.export_snapshot()
-            self._write_json_atomic(self.path, snapshot)
+    def _commit(self, entries: dict[str, MemoryEntry]) -> None:
+        snapshot = {
+            "schema_version": SCHEMA_VERSION,
+            "updated_at": _now_utc(self._updated_at),
+            "entries": [entry.to_dict() for entry in entries.values()],
+        }
+        self._write_json_atomic(self.path, snapshot)
+        # Publish only after replacement succeeds. Failed writes leave the
+        # previous revision untouched, including in the writer's own view.
+        self._entries = entries
+        self._updated_at = snapshot["updated_at"]
+        self._notification = snapshot
+        try:
+            self._revision = self._file_revision()
+        except OSError:
+            self._loaded = False
+        try:
+            self._write_json_atomic(self.backup_path, snapshot)
+        except OSError:
+            # A stale backup could revive a removed memory during recovery.
             try:
-                self._write_json_atomic(self.backup_path, snapshot)
+                self.backup_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            _notify_memory_changed(snapshot)
 
     def list_entries(
         self,
         *,
         types: set[str] | list[str] | tuple[str, ...] | None = None,
         categories: set[str] | list[str] | tuple[str, ...] | None = None,
+        active_only: bool = False,
     ) -> list[dict[str, Any]]:
         with self._lock:
             self._ensure_loaded()
+            now = datetime.now(timezone.utc)
             type_filter = {str(t).strip().lower() for t in types or []}
             category_filter = {str(c).strip().lower() for c in categories or []}
             entries = []
@@ -434,7 +504,8 @@ class MemoryStore:
                     continue
                 if category_filter and entry.category not in category_filter:
                     continue
-                entries.append(entry.to_dict())
+                if not active_only or entry.active_at(now):
+                    entries.append(entry.to_dict())
             return entries
 
     def get_entry(self, entry_id: str) -> dict[str, Any] | None:
@@ -443,45 +514,54 @@ class MemoryStore:
             entry = self._entries.get(_strip_text(entry_id))
             return entry.to_dict() if entry else None
 
+    @staticmethod
+    def _check_revision(expected: str | None, current: str | None) -> None:
+        if expected is None:
+            return
+        if current and (current == expected or (
+            _timestamp(current) is not None and _timestamp(current) == _timestamp(expected)
+        )):
+            return
+        raise MemoryConflictError("Memory changed. Refresh and retry.")
+
     def upsert_entry(
         self,
         entry: MemoryEntry | dict[str, Any] | None = None,
+        *,
+        expected_updated_at: str | None = None,
         **fields: Any,
     ) -> dict[str, Any]:
-        with self._lock:
-            self._ensure_loaded()
+        with self.transaction():
             raw: dict[str, Any] = {}
             if entry is not None:
-                raw = (
-                    entry.to_dict()
-                    if isinstance(entry, MemoryEntry)
-                    else copy.deepcopy(entry)
-                )
+                raw = entry.to_dict() if isinstance(entry, MemoryEntry) else copy.deepcopy(entry)
                 if not isinstance(raw, dict):
                     raise MemoryValidationError("memory entry must be an object")
             raw.update(fields)
-            entry_id = _strip_text(raw.get("id"))
-            existing = self._entries.get(entry_id) if entry_id else None
+            existing = self._entries.get(_strip_text(raw.get("id")))
+            self._check_revision(expected_updated_at, existing.updated_at if existing else None)
+            if existing and expected_updated_at is not None:
+                raw["last_used_at"] = existing.last_used_at
             normalized = validate_entry(raw, existing=existing)
-            self._entries[normalized.id] = normalized
-            self.save()
+            self._commit({**self._entries, normalized.id: normalized})
             return normalized.to_dict()
 
-    def delete_entry(self, entry_id: str) -> bool:
-        with self._lock:
-            self._ensure_loaded()
+    def delete_entry(self, entry_id: str, *, expected_updated_at: str | None = None) -> bool:
+        with self.transaction():
             normalized_id = _strip_text(entry_id)
-            if normalized_id not in self._entries:
+            existing = self._entries.get(normalized_id)
+            if not existing:
                 return False
-            del self._entries[normalized_id]
-            self.save()
+            self._check_revision(expected_updated_at, existing.updated_at)
+            entries = self._entries.copy()
+            del entries[normalized_id]
+            self._commit(entries)
             return True
 
-    def clear(self) -> None:
-        with self._lock:
-            self._ensure_loaded()
-            self._entries.clear()
-            self.save()
+    def clear(self, *, expected_updated_at: str | None = None) -> None:
+        with self.transaction():
+            self._check_revision(expected_updated_at, self._updated_at)
+            self._commit({})
 
     def search(
         self,
@@ -496,39 +576,49 @@ class MemoryStore:
             limit = max(0, int(limit or 0))
             if limit == 0:
                 return []
-            tokens = [
-                t for t in re.split(r"\s+", _strip_text(query).lower()) if t
-            ]
-            candidates = self.list_entries(types=types, categories=categories)
+            tokens = tuple(dict.fromkeys(re.findall(r"\w+", _fold_search(_strip_text(query)))))
             if not tokens:
-                return candidates[:limit]
-
-            scored: list[tuple[int, str, dict[str, Any]]] = []
-            for entry in candidates:
-                haystack = self._entry_search_text(entry)
+                if _strip_text(query):
+                    return []
+                return self.list_entries(types=types, categories=categories, active_only=True)[:limit]
+            type_filter = {str(t).strip().lower() for t in types or []}
+            category_filter = {str(c).strip().lower() for c in categories or []}
+            now = datetime.now(timezone.utc)
+            scored = []
+            for entry in self._entries.values():
+                if type_filter and entry.type not in type_filter:
+                    continue
+                if category_filter and entry.category not in category_filter:
+                    continue
+                if not entry.active_at(now):
+                    continue
+                key, title, body = entry.search_fields
                 score = 0
                 for token in tokens:
-                    if entry["key"] == token:
+                    if len(token) <= 2 and token.isascii() and token not in entry.short_terms:
+                        # Short terms must be whole words, not fragments
+                        # such as "et" in "projets".
+                        continue
+                    if key == token:
                         score += 20
-                    if token in entry["key"]:
+                    if token in key:
                         score += 10
-                    if token in entry["title"].lower():
+                    if token in title:
                         score += 8
-                    if token in haystack:
+                    if token in body:
                         score += 2
                 if score:
-                    scored.append((score, entry.get("updated_at", ""), entry))
+                    scored.append((score, entry.updated_at, entry))
             scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            return [entry for _, _, entry in scored[:limit]]
+            return [entry.to_dict() for _, _, entry in scored[:limit]]
 
     def mark_used(self, entry_id: str) -> bool:
-        with self._lock:
-            self._ensure_loaded()
+        with self.transaction():
             entry = self._entries.get(_strip_text(entry_id))
-            if not entry:
+            if not entry or not entry.active_at(datetime.now(timezone.utc)):
                 return False
-            entry.last_used_at = _now_utc()
-            self.save()
+            updated = replace(entry, last_used_at=_now_utc())
+            self._commit({**self._entries, entry.id: updated})
             return True
 
     def export_snapshot(self) -> dict[str, Any]:
@@ -541,19 +631,39 @@ class MemoryStore:
             }
 
     def _ensure_loaded(self) -> None:
-        if not self._loaded:
-            self.load()
+        revision = self._file_revision()
+        if self._loaded and revision == self._revision:
+            return
+        if revision is None:
+            self._entries = {}
+            self._updated_at = _now_utc()
+        else:
+            try:
+                snapshot = self._read_snapshot(self.path)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                if not self._writing:
+                    # Re-read after acquiring the lock: another process may
+                    # already have repaired or replaced the broken revision.
+                    with self.transaction():
+                        return
+                snapshot = self._recover_from_corruption()
+                revision = self._file_revision()
+            self._apply_snapshot(snapshot)
+        self._revision = revision
+        self._loaded = True
 
     def _apply_snapshot(self, snapshot: dict[str, Any]) -> None:
-        self._updated_at = _strip_text(snapshot.get("updated_at")) or _now_utc()
         entries: dict[str, MemoryEntry] = {}
-        for raw_entry in snapshot.get("entries", []):
+        for raw_entry in snapshot["entries"]:
             normalized = validate_entry(raw_entry, touch_updated=False)
+            if normalized.id in entries:
+                raise MemoryValidationError("Duplicate memory entry id")
             entries[normalized.id] = normalized
         self._entries = entries
+        self._updated_at = snapshot["updated_at"]
 
     def _read_snapshot(self, path: Path) -> dict[str, Any]:
-        with path.open("r", encoding="utf-8", errors="strict") as fh:
+        with path.open("r", encoding="utf-8-sig", errors="strict") as fh:
             data = json.load(fh)
         return self._normalize_snapshot(data)
 
@@ -565,8 +675,6 @@ class MemoryStore:
                 f"unsupported memory schema_version: {data.get('schema_version')!r}"
             )
         entries = data.get("entries")
-        if entries is None:
-            entries = []
         if not isinstance(entries, list):
             raise MemoryValidationError("memory entries must be a list")
         return {
@@ -578,9 +686,8 @@ class MemoryStore:
     def _recover_from_corruption(self) -> dict[str, Any]:
         try:
             backup = self._read_snapshot(self.backup_path)
-            for raw_entry in backup.get("entries", []):
-                validate_entry(raw_entry, touch_updated=False)
-        except Exception:
+            self._apply_snapshot(backup)
+        except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, MemoryValidationError):
             self._move_corrupt_live()
             return {
                 "schema_version": SCHEMA_VERSION,
@@ -601,105 +708,60 @@ class MemoryStore:
                 f"{self.path.stem}.corrupt.{stamp}.{uuid.uuid4().hex[:8]}"
                 f"{self.path.suffix}"
             )
-        try:
-            self.path.replace(target)
-        except OSError:
-            pass
+        self.path.replace(target)
 
     def _write_json_atomic(self, path: Path, data: dict[str, Any]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.parent / f"{self.path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
-        try:
-            with tmp.open("w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False, indent=2, sort_keys=True)
-                fh.write("\n")
-                fh.flush()
-                try:
-                    os.fsync(fh.fileno())
-                except OSError:
-                    pass
-            if sys.platform != "win32":
-                try:
-                    os.chmod(tmp, stat.S_IRUSR | stat.S_IWUSR)
-                except OSError:
-                    pass
-            os.replace(tmp, path)
-            if sys.platform != "win32":
-                try:
-                    os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-                except OSError:
-                    pass
-        finally:
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except OSError:
-                pass
-
-    @staticmethod
-    def _entry_search_text(entry: dict[str, Any]) -> str:
-        parts = [
-            entry.get("key", ""),
-            entry.get("title", ""),
-            entry.get("type", ""),
-            entry.get("category", ""),
-            " ".join(entry.get("tags") or []),
-        ]
-        try:
-            parts.append(json.dumps(entry.get("value"), ensure_ascii=False))
-        except (TypeError, ValueError):
-            parts.append(str(entry.get("value")))
-        return " ".join(str(p).lower() for p in parts)
+        _write_profile_object(os.fspath(path), data)
 
 
 _default_store: MemoryStore | None = None
 
 
-def _store() -> MemoryStore:
+def default_store() -> MemoryStore:
     global _default_store
-    if _default_store is None:
+    if _default_store is None or _default_store.path != MEMORY_FILE:
         _default_store = MemoryStore()
     return _default_store
 
 
 def load() -> dict[str, Any]:
-    return _store().load()
+    return default_store().load()
 
 
 def save() -> None:
-    _store().save()
+    default_store().save()
 
 
 def list_entries(**kwargs: Any) -> list[dict[str, Any]]:
-    return _store().list_entries(**kwargs)
+    return default_store().list_entries(**kwargs)
 
 
 def get_entry(entry_id: str) -> dict[str, Any] | None:
-    return _store().get_entry(entry_id)
+    return default_store().get_entry(entry_id)
 
 
 def upsert_entry(
     entry: MemoryEntry | dict[str, Any] | None = None,
     **fields: Any,
 ) -> dict[str, Any]:
-    return _store().upsert_entry(entry, **fields)
+    return default_store().upsert_entry(entry, **fields)
 
 
 def delete_entry(entry_id: str) -> bool:
-    return _store().delete_entry(entry_id)
+    return default_store().delete_entry(entry_id)
 
 
 def clear() -> None:
-    _store().clear()
+    default_store().clear()
 
 
 def search(query: str, limit: int = 10, **kwargs: Any) -> list[dict[str, Any]]:
-    return _store().search(query, limit=limit, **kwargs)
+    return default_store().search(query, limit=limit, **kwargs)
 
 
 def mark_used(entry_id: str) -> bool:
-    return _store().mark_used(entry_id)
+    return default_store().mark_used(entry_id)
 
 
 def export_snapshot() -> dict[str, Any]:
-    return _store().export_snapshot()
+    return default_store().export_snapshot()

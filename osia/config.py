@@ -603,6 +603,26 @@ _settings_write_state = threading.local()
 
 
 @contextmanager
+def profile_file_lock(path: str | os.PathLike):
+    """Lock a stable sibling across processes, even when the file is replaced.
+
+    The caller owns in-process reentrancy. Closing the handle releases the
+    lock. Never remove the lock file while another process could be waiting.
+    """
+    with open(f"{path}.lock", "a+b") as lock:
+        if sys.platform == "win32":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+@contextmanager
 def settings_transaction():
     """Serialize profile updates across Desktop and the Mobile server."""
     notifications = []
@@ -612,18 +632,7 @@ def settings_transaction():
                 yield
                 return
             _ensure_config_dir()
-            # Lock a stable sibling, since replacing settings.json swaps its inode.
-            # Closing the handle releases the lock; never remove the lock file.
-            with open(f"{SETTINGS_FILE}.lock", "a+b") as lock:
-                if sys.platform == "win32":
-                    import msvcrt
-
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            with profile_file_lock(SETTINGS_FILE):
                 _settings_write_state.held = True
                 _settings_write_state.notifications = notifications
                 try:

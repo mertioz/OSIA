@@ -70,9 +70,12 @@ def test_actual_account_prepare_delivers_canonical_guidance_and_reuses_fresh_thr
     assert "Reuse fresh, authoritative receipts" in base
     assert base.count("ChatGPT account capability context") == 1
     assert "[PROJECT ROOT:" not in base
-    assert "French (fr)" in base.rsplit("[TURN RESPONSE LANGUAGE]", 1)[1]
+    assert "[TURN RESPONSE LANGUAGE]" not in base
+    assert "French (fr)" not in base
+    assert "Ouvre l’application de test." in str(delta)
     assert captured[0]["developer_instructions"] == (
-        "Act as OSIA's provider. Use any applicable hosted or OSIA capability and report only observed outcomes.")
+        "Act as OSIA's provider. Use any applicable hosted or OSIA capability and report only observed outcomes. "
+        "Apply the current OSIA application context when present for this turn's instructions and settings.")
     assert "open_application" in {t["name"] for t in captured[0]["dynamic_tools"]}
     provider._prepare("fixture-conv", "gpt-6-luna", messages)
     assert len(captured) == 1  # No extra thread/request for formatting.

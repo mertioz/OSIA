@@ -211,11 +211,15 @@ def test_canonical_resume_leaves_unknown_click_to_the_selected_model(
     assert terminality.snapshot()["unknown_effects"][click]["outcome"] == "outcome_unknown"
 
 
-def test_legacy_strategy_remains_available_without_canonical_chat_receipts(
+def test_direct_chat_without_receipts_keeps_the_selected_model_in_control(
     monkeypatch,
 ):
-    agent, _provider_calls = scripted(monkeypatch, ["Four."])
+    agent, provider_calls = scripted(monkeypatch, ["Four."])
     agent.clear_tool_attempts()
 
-    assert agent.run("What is 2 + 2?") == "Four."
-    assert agent.last_execution_strategy_snapshot is not None
+    with legacy.execution_strategy_scope("Open the calculator.", ["open_application"]) as outer:
+        assert agent.run("What is 2 + 2?") == "Four."
+        assert legacy.current_execution_strategy() is outer
+    assert len(provider_calls) == 1
+    assert not any(m.get("_execution_strategy") for m in provider_calls[0]["messages"])
+    assert agent.last_execution_strategy_snapshot is None

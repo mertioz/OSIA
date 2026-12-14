@@ -40,6 +40,8 @@ config/desktop_calibration.json
 config/greeting_cache.json
 config/greeting_cache.wav
 config/memory.json
+config/memory.json.lock
+config/.memory.json*.tmp
 config/memory.json.tmp*
 config/memory.json.bak
 config/memory.corrupt.*.json
