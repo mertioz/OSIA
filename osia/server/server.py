@@ -5693,7 +5693,20 @@ async def internal_mobile_catalogue_changed(request: Request):
     host = request.client.host if request.client else ""
     if host not in ("127.0.0.1", "::1", "localhost"):
         return {"ok": False, "error": "forbidden"}
-    await _broadcast_mobile_catalogue(refresh_account=False)
+    # Desktop and the WebSocket server may be separate processes. The server
+    # must invalidate its own account listing before replying to paired clients.
+    from osia.models import invalidate_remote_models
+    from osia.mobile_model_catalogue import request_remote_refresh
+
+    invalidate_remote_models()
+    if _WS_CLIENTS:
+        loop = asyncio.get_running_loop()
+
+        def ready():
+            if not loop.is_closed():
+                asyncio.run_coroutine_threadsafe(_broadcast_mobile_catalogue(refresh_account=False), loop)
+
+        request_remote_refresh(ready)
     return {"ok": True, "clients": len(_WS_CLIENTS)}
 
 
@@ -9490,6 +9503,7 @@ async def websocket_endpoint(ws: WebSocket):
                     saved = False
                 if saved:
                     _invalidate_cached_models(provider)
+                    _request_remote_catalogue_refresh()
                 await out.send_json({"type": "status", "status": "done" if saved else "error"})
                 continue
 
@@ -9679,6 +9693,9 @@ async def websocket_endpoint(ws: WebSocket):
                         f"{logged_detail}"
                     )
                     await out.send_json({"type": "status", "status": "done"})
+                    if setting_key == "anthropic_workspace_id":
+                        _invalidate_cached_models("anthropic")
+                        _request_remote_catalogue_refresh()
                 except Exception as e:
                     print(f"[OSIA Server] set_setting({setting_key!r}) failed: {e}")
                     await out.send_json({"type": "status", "status": "error"})

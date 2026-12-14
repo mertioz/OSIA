@@ -38,7 +38,7 @@ def _client_with_system_skill(tmp_path, name, monkeypatch):
     return client
 
 
-@pytest.mark.parametrize("name", ("review-agent", "create-statusline"))
+@pytest.mark.parametrize("name", ("review-agent", "create-statusline", "match-settings-to-the-task"))
 def test_builtin_system_skills_do_not_block_runtime(
     tmp_path, monkeypatch, name,
 ):

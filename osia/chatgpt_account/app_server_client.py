@@ -94,6 +94,7 @@ inherit = "none"
 _MAX_CODEX_CONFIG_CHARS = 64 * 1024
 _BUILTIN_CODEX_SKILLS = frozenset({
     ".codex-system-skills.marker", "create-statusline", "imagegen",
+    "match-settings-to-the-task",  # Generated in a clean home by Codex 0.177.4.
     "openai-docs", "plugin-creator", "review-agent", "skill-creator",
     "skill-installer",
 })

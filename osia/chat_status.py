@@ -35,6 +35,15 @@ _MISTRAL = "https://docs.mistral.ai/inference/pricing"
 # Exact public model identities only. Unknown/dynamic IDs are not fuzzy-matched
 # to a similarly named model. Prices are USD/1M text tokens, verified above.
 _PRICES = {
+    **{("openai", mid): _price(
+        input_rate, output_rate, _OPENAI + mid, cached, verified_on="2026-12-14",
+        long_context_threshold=272000, long_input_multiplier=2, long_output_multiplier=1.5,
+    ) for mid, input_rate, output_rate, cached in (
+        ("gpt-6.3-astra", 8, 40, .4), ("gpt-6.2-astra", 8, 40, .4),
+        ("gpt-6.2-sol", 2, 10, .1), ("gpt-6-cyber", 20, 100, 2),
+    )},
+    ("openai", "chat-latest"): _price(5, 30, _OPENAI+"chat-latest", .5, verified_on="2026-12-14"),
+    ("openai", "gpt-5.3-codex"): _price(1.75, 14, _OPENAI+"gpt-5.3-codex", .175, verified_on="2026-12-14"),
     ("openai", "gpt-6-astra"): _price(10, 50, _OPENAI+"gpt-6-astra", 1, long_context_threshold=272000, long_input_multiplier=2, long_output_multiplier=1.5),
     ("openai", "gpt-6.1-sol"): _price(2, 10, _OPENAI+"gpt-6.1-sol", .1, long_context_threshold=272000, long_input_multiplier=2, long_output_multiplier=1.5),
     ("openai", "gpt-6.1-terra"): _price(1, 5, _OPENAI+"gpt-6.1-terra", .05, long_context_threshold=272000, long_input_multiplier=2, long_output_multiplier=1.5),

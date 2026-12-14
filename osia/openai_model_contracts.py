@@ -1,4 +1,4 @@
-"""Documented discovery-only contracts, verified 2026-11-04.
+"""Documented discovery-only contracts for the OpenAI API.
 
 Source: https://developers.openai.com/api/docs/models/<model-id>
 These records supplement capability-poor /models responses. They never add
@@ -8,6 +8,9 @@ documented IDs, not guessed suffixes. Unknown efforts retain provider defaults.
 
 # id, context, vision, streaming, protocol, published snapshots
 _CONTRACTS = [
+    ("chat-latest", 400000, True, True, "responses", []),
+    ("gpt-6-cyber", 1050000, True, True, "responses", []),
+    ("gpt-5.3-codex", 400000, True, True, "responses", []),
     ("gpt-4o", 128000, True, True, "chat_completions", ["gpt-4o-2024-11-20","gpt-4o-2024-08-06","gpt-4o-2024-05-13"]),
     ("gpt-4o-mini", 128000, True, True, "chat_completions", ["gpt-4o-mini-2024-07-18"]),
     ("gpt-5", 400000, True, True, "responses", ["gpt-5-2025-08-07"]),
@@ -46,3 +49,7 @@ for _id, _context, _vision, _streaming, _protocol, _snapshots in _CONTRACTS:
             "context_window": _context, "api_protocol": _protocol,
             "request_reasoning_summary": False,
         }
+
+DISCOVERY_CONTRACTS["chat-latest"]["label"] = "Chat Latest"
+DISCOVERY_CONTRACTS["gpt-6-cyber"]["label"] = "GPT-6 Cyber"
+DISCOVERY_CONTRACTS["gpt-5.3-codex"].update(label="GPT-5.3 Codex", lifecycle="deprecated")

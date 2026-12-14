@@ -228,12 +228,18 @@ _register(
 )
 
 
+for _model in ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra"):
+    _register(
+        MODEL_REASONING_CAPABILITIES, "openai", (_model,),
+        _options(_AUTO_OPTION, *[_option(level, level.title(), {"reasoning_effort": level})
+                                 for level in ("low", "medium", "high", "xhigh", "max")]),
+        f"https://developers.openai.com/api/docs/models/{_model}",
+    )
 _register(
-    MODEL_REASONING_CAPABILITIES, "openai",
-    ("gpt-6.1-sol", "gpt-6-astra"),
+    MODEL_REASONING_CAPABILITIES, "openai", ("gpt-5.3-codex",),
     _options(_AUTO_OPTION, *[_option(level, level.title(), {"reasoning_effort": level})
-                           for level in ("low", "medium", "high", "xhigh", "max")]),
-    "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+                             for level in ("low", "medium", "high", "xhigh")]),
+    "https://developers.openai.com/api/docs/models/gpt-5.3-codex",
 )
 _register(
     MODEL_REASONING_CAPABILITIES, "openai", ("gpt-6-luna", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"),

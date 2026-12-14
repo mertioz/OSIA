@@ -194,6 +194,24 @@ def test_unchanged_catalog_preserves_search_pagination_rows_and_selection(models
     assert [row._mid for row in active if isinstance(row, ui._ModelRow) and row.property("active")] == ["example-10"]
 
 
+def test_openai_search_uses_both_label_and_exact_id_without_changing_selection(models):
+    models.set_inventory([
+        {**inventory()[0], "provider_id": "openai", "model_id": mid, "model_display_name": label}
+        for mid, label in [("gpt-6.3-astra", "GPT-6.3 Astra"), ("chat-latest", "Chat Latest")]
+    ] + inventory())
+    models.set_current("chat-latest", "openai")
+    models._show_provider("openai")
+    assert models._model_search.isVisible()
+    assert models._host_layout.itemAt(0).widget()._mid == "gpt-6.3-astra"
+    chosen = QSignalSpy(models.model_changed)
+    models._model_search.setText("gpt-6.3-astra ASTRA")
+    assert models._host_layout.count() == 2  # row and stretch
+    assert models._host_layout.itemAt(0).widget()._mid == "gpt-6.3-astra"
+    models._show_provider("openrouter")
+    assert not models._model_search.text()
+    assert models._current_model == "chat-latest" and chosen.count() == 0
+
+
 def test_changed_availability_and_nested_capabilities_refresh_models(models):
     data = inventory()
     models.set_inventory(data)

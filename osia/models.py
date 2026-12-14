@@ -9,6 +9,8 @@ import copy
 import math
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 
 import requests
 
@@ -128,12 +130,15 @@ HARDCODED_MODELS = [
     {"id": "codestral-2508",      "label": "Codestral",          "provider": "mistral", "tier": "mid",   "vision": False},
 ]
 
-# Documented contract fallback, verified 2026-11-04. These records
+# Documented contract fallback. These records
 # describe capabilities; only discovery proves current account availability.
 HARDCODED_MODELS.extend([
     {"id": mid, "label": label, "provider": "openai", "tier": tier,
      "vision": True, "tool_calls": True, "api_protocol": "responses", "context_window": 1_050_000}
     for mid, label, tier in (
+        ("gpt-6.3-astra", "GPT-6.3 Astra", "best"),
+        ("gpt-6.2-astra", "GPT-6.2 Astra", "best"),
+        ("gpt-6.2-sol", "GPT-6.2 Sol", "best"),
         ("gpt-6-astra", "GPT-6 Astra", "best"), ("gpt-6.1-sol", "GPT-6.1 Sol", "best"),
         ("gpt-6.1-terra", "GPT-6.1 Terra", "mid"), ("gpt-6-luna", "GPT-6 Luna", "light"),
         ("gpt-6-sol", "GPT-6 Sol", "best"), ("gpt-5.6-sol", "GPT-5.6 Sol", "best"),
@@ -357,7 +362,9 @@ _DISCOVERY_LOCK = threading.RLock()
 _DISCOVERY: dict[str, dict] = {}
 _DISCOVERY_INVALIDATED: set[str] = set()
 _DISCOVERY_EPOCH = 0
+_DISCOVERY_REQUEST = 0
 _DISCOVERY_TTL = 900.0
+_LAST_DISCOVERY_START = None
 
 
 class ModelDiscoveryError(RuntimeError):
@@ -367,9 +374,10 @@ class ModelDiscoveryError(RuntimeError):
 
 
 def invalidate_remote_models(provider=None):
-    global _DISCOVERY_EPOCH
+    global _DISCOVERY_EPOCH, _LAST_DISCOVERY_START
     with _DISCOVERY_LOCK:
         _DISCOVERY_EPOCH += 1
+        _LAST_DISCOVERY_START = None
         _DISCOVERY_INVALIDATED.update((provider,) if provider else API_PROVIDERS)
         if provider:
             _DISCOVERY.pop(provider, None)
@@ -381,6 +389,18 @@ def discovery_status() -> dict:
     with _DISCOVERY_LOCK:
         return {provider: {"status": value["status"], "checked_at": value["checked_at"]}
                 for provider, value in _DISCOVERY.items()}
+
+
+def remote_configuration_revision() -> int:
+    """Identity of the current credential/workspace configuration, without secrets."""
+    with _DISCOVERY_LOCK:
+        return _DISCOVERY_EPOCH
+
+
+def remote_refresh_due() -> bool:
+    """Reopening the picker can catch new models without polling on every click."""
+    with _DISCOVERY_LOCK:
+        return _LAST_DISCOVERY_START is None or time.monotonic() - _LAST_DISCOVERY_START >= 60
 
 
 def model_metadata(provider, model_id):
@@ -438,11 +458,11 @@ def _openrouter_price_metadata(raw):
     return safe
 
 
-def _discovered_model(provider, item):
+def _discovered_model(provider, item, *, public_contracts=None):
     mid = item.get("id") or item.get("name") or ""
     if not isinstance(mid, str) or not mid or any(c.isspace() for c in mid):
         return None
-    if provider != "openrouter":
+    if provider not in {"openai", "openrouter"}:
         mid = mid.removeprefix("models/")
     if item.get("active") is False or item.get("archived") is True or item.get("lifecycle") == "retired":
         return None
@@ -466,10 +486,14 @@ def _discovered_model(provider, item):
             return None
     if provider == "groq" and any(p in mid.lower() for p in GROQ_NON_CHAT_PATTERNS):
         return None
-    # OpenAI / xAI list endpoints do not carry chat/endpoint capabilities.
-    # An exact documented contract is required for tool-capable chat selection.
-    if provider == "openai" and not known:
-        return None
+    # A /models identity alone does not establish API or tool compatibility.
+    if provider == "openai":
+        shutdown = item.get("shutdown_date")
+        if isinstance(shutdown, str) and shutdown and shutdown <= datetime.now(timezone.utc).date().isoformat():
+            return None
+        known = known or (public_contracts or {}).get(mid)
+        if not known:
+            return None
     if provider == "xai" and not known and not item.get("_language_model"):
         return None
     if provider == "anthropic" and caps.get("tool_use") is not None and not _supported(caps["tool_use"]):
@@ -578,8 +602,24 @@ def _fetch_remote_models(provider, api_key, timeout):
                      for item in items if isinstance(item, dict)]
         except Exception:
             pass  # Exact documented contracts still work with /models alone.
+    contracts = {}
+    if provider == "openai":
+        from osia.openai_model_discovery import public_contracts
+
+        # Only supplement real Models API records. Public docs cannot grant access.
+        missing = {item["id"] for item in items
+                   if isinstance(item, dict) and item.get("object") == "model"
+                   and isinstance(item.get("id"), str)
+                   and not _documented_model_metadata(provider, item["id"])}
+        contracts = public_contracts(missing, timeout)
+        # The API often supplies the oldest entries first. Keep ties in API order.
+        items = sorted((item for item in items if isinstance(item, dict)),
+                       key=lambda item: item["created"] if type(item.get("created")) is int else 0,
+                       reverse=True)
     for item in items:
-        model = _discovered_model(provider, item) if isinstance(item, dict) else None
+        if not isinstance(item, dict):
+            continue
+        model = _discovered_model(provider, item, public_contracts=contracts)
         if model is not None and model["id"] not in identities:
             identities.add(model["id"])
             out.append(model)
@@ -596,34 +636,51 @@ def fetch_remote_models(provider: str, api_key: str, timeout: float = 5.0) -> li
         return []
 
 
-def discover_all_remote_models(api_keys: dict, timeout: float = 5.0) -> list:
-    from osia.utils.key_chain import iter_keys, is_technical_error
+def _discover_provider(provider, chain, timeout):
+    from osia.utils.key_chain import is_technical_error
 
-    out = []
+    for key in chain:
+        try:
+            models = _fetch_remote_models(provider, key, timeout)
+            return models, "ready" if models else "empty"
+        except Exception as exc:
+            if not is_technical_error(exc):
+                break
+    return [], "error"
+
+
+def discover_all_remote_models(api_keys: dict, timeout: float = 5.0) -> list:
+    """Fetch independent catalogues concurrently, publishing only the latest refresh."""
+    from osia.utils.key_chain import iter_keys
+
+    global _DISCOVERY_REQUEST, _LAST_DISCOVERY_START
     with _DISCOVERY_LOCK:
-        epoch = _DISCOVERY_EPOCH
+        _DISCOVERY_REQUEST += 1
+        generation = (_DISCOVERY_EPOCH, _DISCOVERY_REQUEST)
+        _LAST_DISCOVERY_START = time.monotonic()
+
+    # Resolve chains in the initiating context. Never share headers between providers.
+    chains = {}
     for provider in API_PROVIDERS:
-        # Shared key-chain owner also supports fallback-only configuration.
         chain = list(iter_keys(provider))
         if not chain and api_keys.get(provider):
             chain = [api_keys[provider]]
-        if not chain:
-            continue
-        models, status = [], "error"
-        for key in chain:
-            try:
-                models = _fetch_remote_models(provider, key, timeout)
-                status = "ready" if models else "empty"
-                break
-            except Exception as exc:
-                if not is_technical_error(exc):
-                    break
-        with _DISCOVERY_LOCK:
-            if epoch != _DISCOVERY_EPOCH:
-                continue  # Credentials changed while the request was in flight.
+        if chain:
+            chains[provider] = chain
+    if not chains:
+        return []
+    with ThreadPoolExecutor(max_workers=min(4, len(chains)), thread_name_prefix="model-list") as pool:
+        pending = {p: pool.submit(_discover_provider, p, keys, timeout) for p, keys in chains.items()}
+        results = {p: future.result() for p, future in pending.items()}
+
+    out = []
+    with _DISCOVERY_LOCK:
+        if generation != (_DISCOVERY_EPOCH, _DISCOVERY_REQUEST):
+            return []  # Credentials changed or a newer refresh superseded this one.
+        for provider, (models, status) in results.items():
             _DISCOVERY[provider] = {"models": copy.deepcopy(models), "status": status, "checked_at": time.time()}
             _DISCOVERY_INVALIDATED.discard(provider)
-        out.extend(models)
+            out.extend(models)
     return out
 
 
@@ -667,13 +724,10 @@ def get_all_models_cached(api_keys=None, remote_models=None):
 
 def discover_models_async(callback, api_keys: dict | None = None) -> threading.Thread:
     """Run remote discovery in a daemon thread; invoke callback(remote_models)."""
-    if api_keys is None:
-        from osia.config import load_api_keys
-        api_keys = load_api_keys()
-
     def _run():
         try:
-            remote = discover_all_remote_models(api_keys)
+            # iter_keys reads current credentials after the generation is captured.
+            remote = discover_all_remote_models(api_keys or {})
         except Exception:
             remote = []
         try:

@@ -4080,6 +4080,7 @@ class _ModelPanel(QWidget):
     model_changed = Signal(str, str)
     account_refresh_requested = Signal()
     local_models_refresh_requested = Signal()
+    remote_models_refresh_requested = Signal()
 
     PROVIDER_ORDER = (
         "chatgpt_account", "anthropic", "openai", "deepseek", "google",
@@ -4123,7 +4124,7 @@ class _ModelPanel(QWidget):
         self._model_search.setObjectName("keyInput")
         self._model_search.setClearButtonEnabled(True)
         self._model_search.hide()
-        self._model_search.textChanged.connect(self._filter_openrouter_models)
+        self._model_search.textChanged.connect(self._filter_models)
         self._openrouter_limit = self._OPENROUTER_PAGE_SIZE
         outer.addWidget(self._model_search)
 
@@ -4207,6 +4208,7 @@ class _ModelPanel(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self.remote_models_refresh_requested.emit()
         QTimer.singleShot(50, self, self._request_visible_refreshes)
         self._account_refresh_timer.start()
 
@@ -4255,7 +4257,7 @@ class _ModelPanel(QWidget):
         if self._view == provider:
             return
         self._content_transition.capture()
-        if provider == "openrouter" and self._view != provider:
+        if provider in {"openai", "openrouter"}:
             blocked = self._model_search.blockSignals(True)
             self._model_search.clear()
             self._model_search.blockSignals(blocked)
@@ -4264,9 +4266,9 @@ class _ModelPanel(QWidget):
         self.refresh()
         self._content_transition.start()
 
-    def _filter_openrouter_models(self, _query: str) -> None:
+    def _filter_models(self, _query: str) -> None:
         self._openrouter_limit = self._OPENROUTER_PAGE_SIZE
-        if self._view == "openrouter":
+        if self._view in {"openai", "openrouter"}:
             self.refresh()
 
     def _show_more_openrouter_models(self) -> None:
@@ -4335,9 +4337,10 @@ class _ModelPanel(QWidget):
         )
         self._sub.setText(i18n.t("models.pick_model_sub"))
         is_openrouter = provider == "openrouter"
-        self._model_search.setVisible(is_openrouter)
-        if is_openrouter:
-            search_label = i18n.t("models.openrouter_search")
+        searchable = provider in {"openai", "openrouter"}
+        self._model_search.setVisible(searchable)
+        if searchable:
+            search_label = i18n.t("models.openrouter_search" if is_openrouter else "models.openai_search")
             self._model_search.setPlaceholderText(search_label)
             self._model_search.setAccessibleName(search_label)
 
@@ -4345,18 +4348,20 @@ class _ModelPanel(QWidget):
             self._row_model(entry) for entry in self._inventory
             if entry.get("provider_id") == provider
         ]
-        models.sort(key=lambda m: m.get("label", ""))
+        if provider not in {"openai", "chatgpt_account"}:
+            models.sort(key=lambda m: m.get("label", ""))
         remaining = 0
-        if is_openrouter:
+        if searchable:
             terms = self._model_search.text().casefold().split()
             models = [m for m in models if all(
                 term in f"{m['label']} {m['id']}".casefold() for term in terms
             )]
+        if is_openrouter:
             remaining = max(0, len(models) - self._openrouter_limit)
             models = models[:self._openrouter_limit]
 
         if not models:
-            empty = QLabel(i18n.t("models.openrouter_no_match" if is_openrouter else "models.none_for_provider"))
+            empty = QLabel(i18n.t("models.openrouter_no_match" if searchable else "models.none_for_provider"))
             empty.setObjectName("panelEmpty")
             self._host_layout.insertWidget(0, empty)
             return
@@ -12201,6 +12206,7 @@ class MainPopup(QWidget):
         self._models.local_models_refresh_requested.connect(
             self._request_local_models_refresh
         )
+        self._models.remote_models_refresh_requested.connect(self._refresh_remote_if_due)
         self._settings.local_models_refresh_requested.connect(
             self._request_local_models_refresh
         )
@@ -13044,6 +13050,12 @@ class MainPopup(QWidget):
         from osia.models import discover_models_async
 
         discover_models_async(self._remote_catalogue_ready.emit)
+
+    def _refresh_remote_if_due(self) -> None:
+        from osia.models import remote_refresh_due
+
+        if remote_refresh_due():
+            self._request_remote_catalogue()
 
     def _publish_local_models(self, models: list) -> None:
         self._local_models_ready.emit(list(models))

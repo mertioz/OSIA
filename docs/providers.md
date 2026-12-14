@@ -18,6 +18,33 @@ uses [key_chain](../osia/utils/key_chain.py) for technical failures rather than
 content errors. An existing explicit model selection is preserved. Catalogue
 visibility and credential presence do not establish execution entitlement.
 
+Desktop requests the configured cloud catalogues at startup, after key changes
+and every ten minutes. Opening the picker after a minute also starts a refresh.
+Independent providers run concurrently. A later refresh or credential change
+supersedes older results. Mobile requests a fresh PC inventory on connection
+and when its selector opens. A desktop key change also invalidates the separate
+server cache before a new catalogue is sent to connected phones.
+
+## OpenAI discovery
+
+The [Models API](https://developers.openai.com/api/reference/resources/models/methods/list)
+lists account IDs but omits tool and endpoint capabilities. OSIA uses exact
+bundled contracts first. For new IDs, [the discovery adapter](../osia/openai_model_discovery.py)
+intersects the authenticated list with the [public model index](https://developers.openai.com/api/docs/models/all)
+and checks each matching official model card for text input and output, function
+calling and a compatible endpoint. The adapter sends no API credentials or
+private model names to the documentation site. It caches the public documents
+in memory for up to ten minutes. No inference is required for discovery.
+
+If a card cannot be verified, the new ID waits for another refresh. Bundled
+models still work when the documentation site is offline. Unverified reasoning
+settings and prices are omitted. New protocols or changes to the documentation
+format can require adapter changes. ChatGPT Account uses only the models
+returned by its own Codex runtime. DeepSeek retains the single stable ID
+`deepseek-flash`.
+
+## PC and Mobile
+
 [osia/mobile_model_catalogue.py](../osia/mobile_model_catalogue.py) projects the
 PC-owned identity, display name, source, availability, modalities and effort
 options. Mobile does not maintain another authoritative provider/model list.

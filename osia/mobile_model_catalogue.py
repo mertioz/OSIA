@@ -22,6 +22,7 @@ from osia.models import (
     get_all_models,
     get_all_models_cached,
     invalidate_local_models_cache,
+    remote_configuration_revision,
 )
 from osia.reasoning import (
     get_reasoning_options, model_reasoning_settings_key, resolve_reasoning_option_id,
@@ -548,8 +549,17 @@ def request_remote_refresh(callback: Callable[[], None]) -> None:
             return
         _remote_refreshing = True
 
-    def done(models: list) -> None:
+    def start() -> None:
+        revision = remote_configuration_revision()
+        discover_models_async(lambda models: done(models, revision))
+
+    def done(models: list, revision: int) -> None:
         global _remote_models, _remote_refreshing
+        if revision != remote_configuration_revision():
+            # A key changed mid-request. Keep the waiting sockets until the
+            # replacement catalogue has been read with the current credentials.
+            start()
+            return
         with _remote_lock:
             _remote_models = [dict(item) for item in models if isinstance(item, dict)]
             callbacks = list(_remote_callbacks)
@@ -561,7 +571,7 @@ def request_remote_refresh(callback: Callable[[], None]) -> None:
             except Exception:
                 pass
 
-    discover_models_async(done, api_keys=load_api_keys())
+    start()
 
 
 def validate_and_select(provider_id: str, model_id: str) -> bool:
