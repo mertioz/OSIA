@@ -7570,11 +7570,25 @@ async def websocket_endpoint(ws: WebSocket):
     pending_file_display_names: dict[str, str] = {}
     legacy_uploads = LegacyUploadManager(UPLOAD_DIR)
     attachment_batches = AttachmentBatchManager(ATTACHMENT_UPLOAD_DIR)
+    attachment_io = asyncio.Lock()
+
+    async def _run_attachment_io(function, *args, **kwargs):
+        """Keep durable writes and parsing off the loop, with ordered cleanup."""
+        async with attachment_io:
+            worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # A cancelled to_thread await does not stop the OS operation.
+                # Never remove its inputs or publish a partial batch meanwhile.
+                await asyncio.gather(worker, return_exceptions=True)
+                raise
 
     async def _expire_attachment_batches() -> None:
         while True:
             await asyncio.sleep(15)
-            attachment_batches.expire()
+            async with attachment_io:
+                attachment_batches.expire()
 
     attachment_cleanup_task = asyncio.create_task(_expire_attachment_batches())
     # Live system-metrics push task (heartbeat_data frames). Created once after
@@ -8004,7 +8018,6 @@ async def websocket_endpoint(ws: WebSocket):
                 "[OSIA Server] create_conversation failed: "
                 f"{type(e).__name__}"
             )
-            await out.send_json({"type": "status", "content": "error"})
             return None
         active_conv_id = conv["id"]
         session_history = list(conv.get("messages") or [])
@@ -8030,6 +8043,38 @@ async def websocket_endpoint(ws: WebSocket):
         await out.send_json(snapshot)
         return active_conv_id
 
+    async def _reject_unaccepted_input(
+        msg: dict, request_id: str, code: str, *, conversation_id: str = "", message: str = "",
+    ) -> None:
+        """Return ownership to the submitting composer before durable acceptance."""
+        requested = str(msg.get("conversation_id") or "").strip()
+        batch_id = str(msg.get("attachment_batch_id") or "") if msg.get("type") == "text" else ""
+        correlation = {
+            "conversation_id": conversation_id or requested,
+            "request_id": request_id,
+            "client_request_id": request_id,
+        }
+        if batch_id:
+            # A different request, a different purpose or an already running
+            # turn must keep its files, even for an invalid incoming message.
+            try:
+                batch = attachment_batches.validate_turn_reference(batch_id, requested, request_id)
+            except AttachmentProtocolError as exc:
+                code = exc.code
+            else:
+                if batch.attachment_purpose == "chat":
+                    attachment_batches.release(batch_id)
+            await out.send_json({
+                "type": "attachment_batch_failed", "protocol_version": 1,
+                "batch_id": batch_id, "event_id": f"event_{secrets.token_hex(16)}",
+                "sequence": 0, "category": code, **correlation,
+            })
+            return
+        await out.send_json({
+            "type": "status", "content": "error", "pre_accept_rejection": True,
+            "error": code, **correlation, **({"message": message} if message else {}),
+        })
+
     async def _resolve_turn_conversation(
         msg: dict,
         seed_text,
@@ -8040,24 +8085,18 @@ async def websocket_endpoint(ws: WebSocket):
         requested = str(msg.get("conversation_id") or "").strip()
         if requested:
             if conversations.get_conversation(requested) is None:
-                await out.send_json({
-                    "type": "status",
-                    "content": "error",
-                    "error": "conversation_not_found",
-                    "conversation_id": requested,
-                })
+                await _reject_unaccepted_input(msg, client_request_id, "conversation_not_found")
                 return None
             return requested
         if active_conv_id is not None:
             if not _application_transport_coordination_enabled():
                 return active_conv_id
-            await out.send_json({
-                "type": "status",
-                "content": "error",
-                "error": "missing_conversation_id",
-            })
+            await _reject_unaccepted_input(msg, client_request_id, "missing_conversation_id")
             return None
-        return await _ensure_active_conv(seed_text, client_request_id)
+        resolved = await _ensure_active_conv(seed_text, client_request_id)
+        if resolved is None:
+            await _reject_unaccepted_input(msg, client_request_id, "persistence_unavailable")
+        return resolved
 
     async def _accept_user_turn_before_spawn(
         conv_id: str,
@@ -10430,7 +10469,10 @@ async def websocket_endpoint(ws: WebSocket):
 
             # --- Transactional attachment upload ---
             if msg_type in ATTACHMENT_EVENT_TYPES:
-                responses = attachment_batches.handle(msg)
+                if msg_type == "attachment_file_complete":
+                    responses = await _run_attachment_io(attachment_batches.handle, msg)
+                else:
+                    responses = attachment_batches.handle(msg)
                 for response in responses:
                     await out.send_json(response)
                 continue
@@ -10670,8 +10712,26 @@ async def websocket_endpoint(ws: WebSocket):
 
             # --- Text message ---
             if msg_type == "text":
-                user_text = msg.get("content", "").strip()
+                client_request_id = _clean_client_request_id(
+                    msg.get("request_id") or msg.get("client_request_id"),
+                )
+                if client_request_id is None:
+                    if _application_transport_coordination_enabled():
+                        await out.send_json({
+                            "type": "status",
+                            "content": "error",
+                            "error": "missing_or_invalid_request_id",
+                        })
+                        continue
+                    client_request_id = _legacy_request_id()
+                content = msg.get("content")
+                user_text = content.strip() if isinstance(content, str) else ""
                 if not user_text:
+                    if msg.get("attachment_batch_id"):
+                        await _reject_unaccepted_input(msg, client_request_id, "empty_message")
+                    continue
+                if msg.get("attachment_batch_id") and msg.get("waiting_turn_command") is True:
+                    await _reject_unaccepted_input(msg, client_request_id, "waiting_turn_command")
                     continue
                 raw_turn_directives = msg.get("turn_directives")
                 turn_directives = None
@@ -10686,24 +10746,8 @@ async def websocket_endpoint(ws: WebSocket):
                         canonical_turn_directives = turn_directives.canonical_json()
                     except Exception as exc:
                         error_code = getattr(exc, "code", "invalid_directives")
-                        await out.send_json({
-                            "type": "status",
-                            "content": "error",
-                            "error": error_code,
-                        })
+                        await _reject_unaccepted_input(msg, client_request_id, error_code)
                         continue
-                client_request_id = _clean_client_request_id(
-                    msg.get("request_id") or msg.get("client_request_id"),
-                )
-                if client_request_id is None:
-                    if _application_transport_coordination_enabled():
-                        await out.send_json({
-                            "type": "status",
-                            "content": "error",
-                            "error": "missing_or_invalid_request_id",
-                        })
-                        continue
-                    client_request_id = _legacy_request_id()
                 attachment_batch_id = str(msg.get("attachment_batch_id") or "")
                 validated_attachment_batch = None
                 attachment_validation_error = None
@@ -10795,7 +10839,8 @@ async def websocket_endpoint(ws: WebSocket):
                 )
 
                 def _discard_replayed_text_inputs() -> None:
-                    if validated_attachment_batch is not None:
+                    if (validated_attachment_batch is not None
+                            and validated_attachment_batch.attachment_purpose == "chat"):
                         attachment_batches.release(attachment_batch_id)
                     if legacy_candidate_files:
                         legacy_uploads.cleanup(legacy_candidate_files)
@@ -10805,6 +10850,13 @@ async def websocket_endpoint(ws: WebSocket):
                             except ValueError:
                                 pass
                             pending_file_display_names.pop(path, None)
+
+                async def _reject_input_conflict(conversation_id: str = "") -> None:
+                    if legacy_candidate_files:
+                        _discard_replayed_text_inputs()
+                    await _reject_unaccepted_input(
+                        msg, client_request_id, "request_id_conflict", conversation_id=conversation_id,
+                    )
 
                 try:
                     if await _send_existing_turn_status_for_request(
@@ -10817,12 +10869,7 @@ async def websocket_endpoint(ws: WebSocket):
                         _discard_replayed_text_inputs()
                         continue
                 except ValueError:
-                    _discard_replayed_text_inputs()
-                    await out.send_json({
-                        "type": "status",
-                        "content": "error",
-                        "error": "request_id_conflict",
-                    })
+                    await _reject_input_conflict()
                     continue
                 # A completed attachment turn has already released its
                 # temporary batch.  Replay it from canonical persistence before
@@ -10841,13 +10888,7 @@ async def websocket_endpoint(ws: WebSocket):
                             _discard_replayed_text_inputs()
                             continue
                     except ValueError:
-                        _discard_replayed_text_inputs()
-                        await out.send_json({
-                            "type": "status",
-                            "content": "error",
-                            "error": "request_id_conflict",
-                            "conversation_id": requested_conversation_id,
-                        })
+                        await _reject_input_conflict(requested_conversation_id)
                         continue
                 if attachment_validation_error is not None:
                     await out.send_json({
@@ -10883,13 +10924,7 @@ async def websocket_endpoint(ws: WebSocket):
                             _discard_replayed_text_inputs()
                             continue
                     except ValueError:
-                        _discard_replayed_text_inputs()
-                        await out.send_json({
-                            "type": "status",
-                            "content": "error",
-                            "error": "request_id_conflict",
-                            "conversation_id": _conv,
-                        })
+                        await _reject_input_conflict(_conv)
                         continue
                     try:
                         from osia.slash_commands import validate_live
@@ -10917,18 +10952,13 @@ async def websocket_endpoint(ws: WebSocket):
                         locale = normalize_locale(msg.get("locale")) or "en"
                         message_fn = getattr(exc, "message", None)
                         safe_message = message_fn(locale) if callable(message_fn) else "Invalid slash directives."
-                        await out.send_json({
-                            "type": "status",
-                            "content": "error",
-                            "error": error_code,
-                            "message": safe_message,
-                            "conversation_id": _conv,
-                            "client_request_id": client_request_id,
-                            "request_id": client_request_id,
-                        })
+                        await _reject_unaccepted_input(
+                            msg, client_request_id, error_code, conversation_id=_conv,
+                            message=safe_message,
+                        )
                         continue
                     if _is_conversation_busy(_conv):
-                        if await _handle_waiting_tool_command(
+                        if not attachment_batch_id and await _handle_waiting_tool_command(
                             out, _conv, user_text,
                         ):
                             continue
@@ -10944,13 +10974,7 @@ async def websocket_endpoint(ws: WebSocket):
                                 _discard_replayed_text_inputs()
                                 continue
                         except ValueError:
-                            _discard_replayed_text_inputs()
-                            await out.send_json({
-                                "type": "status",
-                                "content": "error",
-                                "error": "request_id_conflict",
-                                "conversation_id": _conv,
-                            })
+                            await _reject_input_conflict(_conv)
                             continue
                     if waiting_turn_command:
                         # The suspended turn may have reached terminal between
@@ -10987,19 +11011,35 @@ async def websocket_endpoint(ws: WebSocket):
                             })
                             continue
                         try:
-                            agent_input = build_agent_input(
-                                user_text,
+                            agent_input = await _run_attachment_io(
+                                build_agent_input, user_text,
                                 committed_attachments,
                                 owner_id=_conv,
                                 permission_epoch=_current_policy_epoch(),
                                 source_refs_out=created_source_refs,
                                 image_artifacts_out=turn_image_artifacts,
                             )
-                        except BaseException:
+                        except BaseException as exc:
                             _release_unaccepted_source_refs(
                                 created_source_refs, owner_id=_conv,
                             )
-                            raise
+                            attachment_batches.release(attachment_batch_id)
+                            if not isinstance(exc, Exception):
+                                raise
+                            code = (
+                                exc.code if isinstance(exc, AttachmentProtocolError)
+                                else "temporary_storage_failed" if isinstance(exc, OSError)
+                                else "attachment_processing_failed"
+                            )
+                            await out.send_json({
+                                "type": "attachment_batch_failed", "protocol_version": 1,
+                                "batch_id": attachment_batch_id, "conversation_id": _conv,
+                                "client_request_id": client_request_id,
+                                "request_id": client_request_id,
+                                "event_id": f"event_{secrets.token_hex(16)}",
+                                "sequence": 0, "category": code,
+                            })
+                            continue
                         display_names = ", ".join(
                             item.display_name for item in committed_attachments
                         )
@@ -11098,6 +11138,8 @@ async def websocket_endpoint(ws: WebSocket):
                                     metadata_item.update(next(image_metadata, {}))
                             turn_meta["attachment_metadata"] = attachment_metadata
                     except BaseException:
+                        if attachment_batch_id:
+                            attachment_batches.release(attachment_batch_id)
                         if isinstance(turn_meta, dict):
                             _release_unaccepted_turn_sources(
                                 turn_meta, owner_id=_conv,
@@ -11119,6 +11161,8 @@ async def websocket_endpoint(ws: WebSocket):
                             )
                         )
                     except BaseException:
+                        if attachment_batch_id:
+                            attachment_batches.release(attachment_batch_id)
                         _release_unaccepted_turn_sources(
                             turn_meta, owner_id=_conv,
                         )

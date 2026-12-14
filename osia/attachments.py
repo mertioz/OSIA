@@ -29,6 +29,9 @@ from typing import Callable
 
 
 ATTACHMENT_PROTOCOL_VERSION = 1
+# Negotiated with Mobile on direct LAN. A window is at most 320 KiB of
+# plaintext. The final receipt still requires every hash and file to match.
+ATTACHMENT_ACK_WINDOW = 16
 MAX_ATTACHMENT_FILES = 10
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 ATTACHMENT_CHUNK_BYTES = 20 * 1024
@@ -109,7 +112,10 @@ def _parse_timestamp(value, code: str) -> float:
         raise AttachmentProtocolError(code) from exc
     if parsed.tzinfo is None:
         raise AttachmentProtocolError(code)
-    return parsed.astimezone(timezone.utc).timestamp()
+    try:
+        return parsed.astimezone(timezone.utc).timestamp()
+    except (OSError, OverflowError, ValueError) as exc:
+        raise AttachmentProtocolError(code) from exc
 
 
 def sanitize_display_name(value: str) -> str:
@@ -164,8 +170,7 @@ def detect_type(path: Path, display_name: str) -> tuple[str, str]:
         return category, mime
     except Exception:
         pass
-    suffix = Path(display_name).suffix.lower()
-    return "file", "application/octet-stream" if suffix not in _IMAGE_MIME else "application/octet-stream"
+    return "file", "application/octet-stream"
 
 
 def detect_image_mime(data: bytes) -> str | None:
@@ -365,8 +370,25 @@ class AttachmentBatchManager:
         batch_id = str(frame.get("batch_id") or "")
         event_id = str(frame.get("event_id") or "")
         fingerprint = ""
+        current = self._batches.get(batch_id)
+        if current is not None and current.consumed:
+            # Ownership has moved to the running turn. Its finalizer is the
+            # only component that may release the input from this point on.
+            return []
         try:
             batch_id = _require_id(batch_id, "invalid_batch_id")
+            if current is not None:
+                if self._clock() >= current.expires_at:
+                    self.release(batch_id)
+                    raise AttachmentProtocolError("expired_batch")
+                if event_type != "attachment_batch_prepare":
+                    if (frame.get("request_id") != current.request_id
+                            or frame.get("client_request_id") != current.request_id):
+                        raise AttachmentProtocolError("request_id_mismatch")
+                    if str(frame.get("conversation_id") or "") != current.conversation_id:
+                        raise AttachmentProtocolError("conversation_id_mismatch")
+                    if frame.get("attachment_purpose", "chat") != current.attachment_purpose:
+                        raise AttachmentProtocolError("attachment_purpose_mismatch")
             event_id = _require_id(event_id, "invalid_event_id")
             fingerprint = _canonical_fingerprint(frame)
             previous = self._events.get(event_id)
@@ -374,6 +396,10 @@ class AttachmentBatchManager:
                 previous_batch, previous_fingerprint, response = previous
                 if previous_batch != batch_id or previous_fingerprint != fingerprint:
                     raise AttachmentProtocolError("event_id_conflict")
+                if current is None and any(item.get("type") in {
+                    "attachment_batch_accept", "attachment_chunk_ack", "attachment_batch_commit_ack",
+                } for item in response):
+                    raise AttachmentProtocolError("stale_batch")
                 return [dict(item) for item in response]
 
             if event_type == "attachment_batch_prepare":
@@ -386,9 +412,11 @@ class AttachmentBatchManager:
                 response = self._dispatch(batch, frame)
             self._remember_event(event_id, batch_id, fingerprint, response)
             return response
-        except AttachmentProtocolError as exc:
+        except (AttachmentProtocolError, OSError) as exc:
+            code = exc.code if isinstance(exc, AttachmentProtocolError) else "temporary_storage_failed"
             if event_type != "attachment_batch_prepare":
-                self._fail_batch(batch_id)
+                if code not in {"request_id_mismatch", "conversation_id_mismatch", "attachment_purpose_mismatch"}:
+                    self._fail_batch(batch_id)
                 response_type = "attachment_batch_failed"
             else:
                 response_type = "attachment_batch_reject"
@@ -396,11 +424,12 @@ class AttachmentBatchManager:
                 "type": response_type,
                 "protocol_version": ATTACHMENT_PROTOCOL_VERSION,
                 "batch_id": batch_id if _ID_RE.fullmatch(batch_id) else "invalid",
+                "conversation_id": str(frame.get("conversation_id") or ""),
                 "client_request_id": str(frame.get("client_request_id") or ""),
                 "request_id": str(frame.get("request_id") or frame.get("client_request_id") or ""),
                 "event_id": f"event_{secrets.token_hex(16)}",
                 "sequence": 0,
-                "category": exc.code,
+                "category": code,
             }]
             if (
                 fingerprint
@@ -436,6 +465,8 @@ class AttachmentBatchManager:
             return [dict(existing.accept_frame)]
         if batch_id in self._tombstones:
             raise AttachmentProtocolError("stale_batch")
+        if len(self._batches) >= MAX_ACTIVE_BATCHES:
+            self.expire()
         if len(self._batches) >= MAX_ACTIVE_BATCHES:
             raise AttachmentProtocolError("attachment_batch_in_progress")
         if frame.get("protocol_version") != ATTACHMENT_PROTOCOL_VERSION:
@@ -573,6 +604,8 @@ class AttachmentBatchManager:
             "aggregate_size": aggregate_size,
             "attachment_purpose": attachment_purpose,
         }
+        if type(frame.get("ack_window")) is int and frame["ack_window"] == ATTACHMENT_ACK_WINDOW:
+            accept["ack_window"] = ATTACHMENT_ACK_WINDOW
         self._batches[batch_id] = _BatchState(
             batch_id=batch_id,
             conversation_id=conversation_id,
@@ -599,13 +632,8 @@ class AttachmentBatchManager:
         )
         if sequence != batch.last_sequence + 1:
             raise AttachmentProtocolError("out_of_order_event")
-        if str(frame.get("client_request_id") or "") != batch.request_id:
-            raise AttachmentProtocolError("request_id_mismatch")
-        if str(frame.get("request_id") or "") != batch.request_id:
-            raise AttachmentProtocolError("request_id_mismatch")
-        conversation_id = str(frame.get("conversation_id") or "")
-        if conversation_id != batch.conversation_id:
-            raise AttachmentProtocolError("conversation_id_mismatch")
+        if frame.get("protocol_version") != ATTACHMENT_PROTOCOL_VERSION:
+            raise AttachmentProtocolError("unsupported_protocol_version")
         batch.last_sequence = sequence
 
     def _dispatch(self, batch: _BatchState, frame: dict) -> list[dict]:
@@ -615,6 +643,20 @@ class AttachmentBatchManager:
             return []
         if event_type == "attachment_file_chunk":
             self._file_chunk(batch, frame)
+            if batch.accept_frame.get("ack_window") == ATTACHMENT_ACK_WINDOW:
+                chunks = sum(item.next_chunk for item in batch.files.values())
+                if chunks and chunks % ATTACHMENT_ACK_WINDOW == 0:
+                    return [{
+                        "type": "attachment_chunk_ack",
+                        "protocol_version": ATTACHMENT_PROTOCOL_VERSION,
+                        "batch_id": batch.batch_id,
+                        "conversation_id": batch.conversation_id,
+                        "client_request_id": batch.request_id,
+                        "request_id": batch.request_id,
+                        "event_id": f"event_{secrets.token_hex(16)}",
+                        "sequence": batch.last_sequence,
+                        "received_bytes": sum(item.bytes_written for item in batch.files.values()),
+                    }]
             return []
         if event_type == "attachment_file_complete":
             self._file_complete(batch, frame)
@@ -754,9 +796,9 @@ class AttachmentBatchManager:
         if file_state.bytes_written != file_state.declared_size:
             raise AttachmentProtocolError("size_mismatch")
         try:
-            file_state.handle.flush()
-            os.fsync(file_state.handle.fileno())
-            file_state.handle.close()
+            with file_state.handle as handle:
+                handle.flush()
+                os.fsync(handle.fileno())
         except OSError as exc:
             raise AttachmentProtocolError("temporary_storage_failed") from exc
         finally:
@@ -889,6 +931,9 @@ class AttachmentBatchManager:
             raise AttachmentProtocolError("request_id_mismatch")
         if batch.consumed:
             raise AttachmentProtocolError("attachment_batch_already_consumed")
+        if self._clock() >= batch.expires_at:
+            self.release(batch_id)
+            raise AttachmentProtocolError("expired_batch")
         return batch
 
     def release(self, batch_id: str) -> bool:
@@ -1061,74 +1106,64 @@ def build_agent_input(
             "image/gif", "image/jpeg", "image/png", "image/webp",
         }
     ]
+    from osia.document_sources import DocumentSourceError, get_source_store
+
+    store = get_source_store()
     sources = [item for item in ordered if item not in image_items]
     text = prompt.strip()
-    if sources:
-        from osia.document_sources import get_source_store
-
-        capabilities = []
-        for item in sources:
-            if owner_id:
-                capability = get_source_store().create(
-                    item.path,
-                    owner_id=owner_id,
-                    source_kind="mobile_attachment",
-                    display_name=item.display_name,
-                    declared_mime=item.detected_mime,
-                    permission_epoch=permission_epoch,
-                )
-            else:
-                capability = get_source_store().create_for_current_owner(
-                    item.path,
-                    source_kind="mobile_attachment",
-                    display_name=item.display_name,
-                    declared_mime=item.detected_mime,
-                    permission_epoch=permission_epoch,
-                )
-            capabilities.append(capability)
-            if source_refs_out is not None:
-                source_refs_out.append(str(capability["source_ref"]))
-        bullets = "\n".join(
-            f"{index}. source_ref={item['source_ref']} type={item['type_label']} "
-            f"state={item['state']}"
-            + (f" category={item['category']}" if item.get("category") else "")
-            for index, item in enumerate(capabilities, start=1)
-        )
-        text = (
-            "[Non-image document attachments in original order. Use read_document "
-            "with each opaque source_ref, then query_document; never request or "
-            "infer a local path:\n"
-            f"{bullets}\n]\n\n{text}"
-        ).strip()
-    if not image_items:
-        return text
-
-    from osia.image_inputs import (
-        ImageInputError,
-        ImageSourceType,
-        create_image_artifact,
-    )
-
     artifacts = []
-    for item in image_items:
-        try:
-            data = item.path.read_bytes()
-        except OSError as exc:
-            raise AttachmentProtocolError("file_read_failed") from exc
-        try:
-            artifact = create_image_artifact(
-                data, item.detected_mime, ImageSourceType.USER_UPLOAD,
-                maximum_bytes=MAX_ATTACHMENT_BYTES,
+    with store.preparing_sources(owner_id, pending_out=source_refs_out) as capabilities:
+        for item in sources:
+            try:
+                metadata = dict(
+                    source_kind="mobile_attachment", display_name=item.display_name,
+                    declared_mime=item.detected_mime, permission_epoch=permission_epoch,
+                    expected_sha256=item.sha256,
+                )
+                capability = (
+                    store.create(item.path, owner_id=owner_id, **metadata)
+                    if owner_id else store.create_for_current_owner(item.path, **metadata)
+                )
+            except DocumentSourceError as exc:
+                code = "hash_mismatch" if exc.category == "source_changed" else exc.category
+                raise AttachmentProtocolError(code) from exc
+            capabilities.append(capability)
+
+        if sources:
+            bullets = "\n".join(
+                f"{source.logical_order + 1}. source_ref={item['source_ref']} type={item['type_label']} "
+                f"state={item['state']}"
+                + (f" category={item['category']}" if item.get("category") else "")
+                for source, item in zip(sources, capabilities)
             )
-        except ImageInputError as exc:
-            raise AttachmentProtocolError("invalid_image") from exc
-        artifacts.append(artifact)
+            text = (
+                "[Non-image documents numbered by original attachment position. Use read_document "
+                "with each opaque source_ref, then query_document. Never request or infer a local path.\n"
+                f"{bullets}\n]\n\n{text}"
+            ).strip()
+        result = text
+        if image_items:
+            from osia.image_inputs import ImageInputError, ImageSourceType, create_image_artifact
+
+            for item in image_items:
+                try:
+                    data, _ = store._read_snapshot(item.path)
+                except DocumentSourceError as exc:
+                    raise AttachmentProtocolError("file_read_failed") from exc
+                if len(data) != item.byte_size or hashlib.sha256(data).hexdigest() != item.sha256:
+                    raise AttachmentProtocolError("hash_mismatch")
+                try:
+                    artifacts.append(create_image_artifact(
+                        data, item.detected_mime, ImageSourceType.USER_UPLOAD,
+                        maximum_bytes=MAX_ATTACHMENT_BYTES,
+                    ))
+                except ImageInputError as exc:
+                    raise AttachmentProtocolError("invalid_image") from exc
+            result = _build_image_content(
+                text or "Analyze the attached image or images.", artifacts, owner_id=str(owner_id or ""),
+            )
+        if source_refs_out is not None:
+            source_refs_out.extend(item["source_ref"] for item in capabilities)
         if image_artifacts_out is not None:
-            image_artifacts_out.append(artifact)
-    if not text:
-        text = "Analyze the attached image or images."
-    return _build_image_content(
-        text,
-        artifacts,
-        owner_id=str(owner_id or ""),
-    )
+            image_artifacts_out.extend(artifacts)
+        return result

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import math
@@ -510,7 +511,7 @@ def test_attachment_labels_are_byte_proved_and_agent_input_is_opaque(
         display_name="voice.wav",
         path=path,
         byte_size=path.stat().st_size,
-        sha256="b" * 64,
+        sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
         detected_category=category,
         detected_mime=mime,
     )

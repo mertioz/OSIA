@@ -15,6 +15,7 @@ import shutil
 import stat
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from osia.config import PRIVATE_DATA_DIR as _PRIVATE_DATA_DIR
@@ -120,10 +121,14 @@ class DocumentSourceStore:
         display_name: str = "",
         declared_mime: str = "",
         permission_epoch: int | None = None,
+        expected_sha256: str | None = None,
+        expected_stat: tuple[int, int, int, int] | None = None,
     ) -> dict:
         data, info = self._read_snapshot(Path(path).expanduser())
         return self._create_bytes(
             data,
+            expected_sha256=expected_sha256,
+            expected_stat=expected_stat,
             owner_digest=owner_hash(owner_id),
             source_kind=source_kind,
             private_name=Path(str(display_name or "")).name[:260],
@@ -145,12 +150,16 @@ class DocumentSourceStore:
         display_name: str = "",
         declared_mime: str = "",
         permission_epoch: int | None = None,
+        expected_sha256: str | None = None,
+        expected_stat: tuple[int, int, int, int] | None = None,
     ) -> dict:
         from osia import document_artifacts
 
         data, info = self._read_snapshot(Path(path).expanduser())
         return self._create_bytes(
             data,
+            expected_sha256=expected_sha256,
+            expected_stat=expected_stat,
             owner_digest=document_artifacts.current_owner_hash(),
             source_kind=source_kind,
             private_name=Path(str(display_name or "")).name[:260],
@@ -172,12 +181,21 @@ class DocumentSourceStore:
         declared_mime: str,
         permission_epoch: int | None,
         source_stat: dict,
+        expected_sha256: str | None = None,
+        expected_stat: tuple[int, int, int, int] | None = None,
     ) -> dict:
         if not _HASH_RE.fullmatch(str(owner_digest or "")):
             raise DocumentSourceError("source_unavailable")
         kind = str(source_kind or "")
         if not _SAFE_KIND_RE.fullmatch(kind):
             raise DocumentSourceError("source_unavailable")
+        if expected_stat is not None and expected_stat != (
+            source_stat["device"], source_stat["inode"], source_stat["size"], source_stat["modified_ns"],
+        ):
+            raise DocumentSourceError("source_changed")
+        digest = hashlib.sha256(data).hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise DocumentSourceError("source_changed")
         identity = None
         failure = None
         limit_kind = None
@@ -188,7 +206,6 @@ class DocumentSourceStore:
         except DocumentIdentityError as exc:
             failure = exc.category
             limit_kind = exc.limit_kind
-        digest = hashlib.sha256(data).hexdigest()
         created_at = int(self._clock())
         source_ref = "src_" + secrets.token_hex(16)
         private = {
@@ -496,7 +513,31 @@ class DocumentSourceStore:
     ) -> tuple[str, ...]:
         """Return only exact owned refs whose deletion remains indeterminate."""
 
-        expected_owner = owner_hash(owner_id)
+        return self._release_confirmed(source_refs, owner_hash(owner_id))
+
+    @contextmanager
+    def preparing_sources(self, owner_id: str | None, *, pending_out: list[str] | None = None):
+        """Roll back only unbound document copies created by this preparation."""
+        created = []
+        try:
+            yield created
+        except BaseException:
+            if created:
+                from osia import document_artifacts
+
+                digest = owner_hash(owner_id) if owner_id else document_artifacts.current_owner_hash()
+                # Desktop drafts can contain more than one Mobile protocol batch.
+                for item in created:
+                    ref = item["source_ref"]
+                    try:
+                        pending = self._release_confirmed([ref], digest)
+                    except (DocumentSourceError, OSError):
+                        pending = (ref,)
+                    if pending_out is not None:
+                        pending_out.extend(pending)
+            raise
+
+    def _release_confirmed(self, source_refs, expected_owner: str) -> tuple[str, ...]:
         refs = [valid_source_ref(value) for value in source_refs]
         if len(refs) > 10 or len(set(refs)) != len(refs):
             raise DocumentSourceError("duplicate_source")

@@ -319,7 +319,13 @@ def _read_image_snapshot(item: DraftAttachment) -> bytes:
     try:
         with item.source_path.open("rb") as handle:
             before = os.fstat(handle.fileno())
-            data = handle.read()
+            if (not stat.S_ISREG(before.st_mode) or before.st_size != item.size_bytes
+                    or (item.inode and before.st_ino != item.inode)
+                    or (item.device and before.st_dev != item.device)):
+                raise DesktopAttachmentError(
+                    "changed_file", attachment_id=item.draft_id, display_name=item.display_name,
+                )
+            data = handle.read(item.size_bytes + 1)
             after = os.fstat(handle.fileno())
     except OSError as exc:
         raise DesktopAttachmentError(
@@ -396,80 +402,75 @@ def prepare_desktop_turn(
                 model=model,
             ) from exc
 
-    document_capabilities = []
-    if files:
-        from osia.document_sources import DocumentSourceError, get_source_store
+    from osia.document_sources import DocumentSourceError, get_source_store
 
-        try:
-            for item in files:
-                if owner_id:
-                    capability = get_source_store().create(
-                        item.source_path,
-                        owner_id=owner_id,
-                        source_kind="desktop_attachment",
-                        display_name=item.display_name,
-                        declared_mime=item.detected_mime,
-                        permission_epoch=permission_epoch,
-                    )
-                else:
-                    capability = get_source_store().create_for_current_owner(
-                        item.source_path,
-                        source_kind="desktop_attachment",
-                        display_name=item.display_name,
-                        declared_mime=item.detected_mime,
-                        permission_epoch=permission_epoch,
-                    )
+    store = get_source_store()
+    with store.preparing_sources(owner_id) as document_capabilities:
+        for item in files:
+            try:
+                metadata = dict(
+                    source_kind="desktop_attachment",
+                    display_name=item.display_name,
+                    declared_mime=item.detected_mime,
+                    permission_epoch=permission_epoch,
+                    expected_stat=(item.device, item.inode, item.size_bytes, item.modified_ns),
+                )
+                capability = (
+                    store.create(item.source_path, owner_id=owner_id, **metadata)
+                    if owner_id else store.create_for_current_owner(item.source_path, **metadata)
+                )
                 document_capabilities.append(capability)
-        except DocumentSourceError as exc:
-            raise DesktopAttachmentError(
-                exc.category,
-                attachment_id=item.draft_id,
-                display_name=item.display_name,
-            ) from exc
+            except (DocumentSourceError, OSError) as exc:
+                code = exc.category if isinstance(exc, DocumentSourceError) else "unreadable_file"
+                raise DesktopAttachmentError(
+                    "changed_file" if code == "source_changed" else code,
+                    attachment_id=item.draft_id, display_name=item.display_name,
+                ) from exc
 
-    text_parts = []
-    if files:
-        source_lines = "\n".join(
-            f"{ordered.index(item) + 1}. source_ref={capability['source_ref']} "
-            f"type={capability['type_label']} state={capability['state']}"
-            + (f" category={capability['category']}" if capability.get("category") else "")
-            for item, capability in zip(files, document_capabilities)
-        )
-        text_parts.append(
-            "[Documents available through read_document using only each opaque "
-            "source_ref, followed by query_document. Never request or infer a "
-            "local path:\n"
-            + source_lines
-            + "\n]"
-        )
-    clean_prompt = str(prompt or "").strip()
-    if clean_prompt:
-        text_parts.append(clean_prompt)
-    elif files and not images:
-        text_parts.append("Analyze the attached document or documents.")
-    elif images:
-        text_parts.append("Analyze the attached image or images.")
-    provider_text = "\n\n".join(text_parts)
+        text_parts = []
+        if files:
+            positions = {item.draft_id: n for n, item in enumerate(ordered, 1)}
+            source_lines = "\n".join(
+                f"{positions[item.draft_id]}. source_ref={capability['source_ref']} "
+                f"type={capability['type_label']} state={capability['state']}"
+                + (f" category={capability['category']}" if capability.get("category") else "")
+                for item, capability in zip(files, document_capabilities)
+            )
+            text_parts.append(
+                "[Documents available through read_document using only each opaque "
+                "source_ref, followed by query_document. Never request or infer a "
+                "local path:\n"
+                + source_lines
+                + "\n]"
+            )
+        clean_prompt = str(prompt or "").strip()
+        if clean_prompt:
+            text_parts.append(clean_prompt)
+        elif files and not images:
+            text_parts.append("Analyze the attached document or documents.")
+        elif images:
+            text_parts.append("Analyze the attached image or images.")
+        provider_text = "\n\n".join(text_parts)
 
-    provider_content: str | list[dict] = (
-        content_with_images(
-            provider_text,
-            image_artifacts,
-            owner_id=str(owner_id or ""),
+        provider_content: str | list[dict] = (
+            content_with_images(
+                provider_text,
+                image_artifacts,
+                owner_id=str(owner_id or ""),
+            )
+            if image_artifacts else provider_text
         )
-        if image_artifacts else provider_text
-    )
 
-    display_lines = [clean_prompt] if clean_prompt else []
-    display_lines.extend(f"📎 {item.display_name}" for item in ordered)
-    return PreparedDesktopTurn(
-        provider_content=provider_content,
-        display_text="\n".join(display_lines),
-        attachment_ids=tuple(item.draft_id for item in ordered),
-        image_references=tuple(
-            artifact.safe_reference() for artifact in image_artifacts
-        ),
-    )
+        display_lines = [clean_prompt] if clean_prompt else []
+        display_lines.extend(f"📎 {item.display_name}" for item in ordered)
+        return PreparedDesktopTurn(
+            provider_content=provider_content,
+            display_text="\n".join(display_lines),
+            attachment_ids=tuple(item.draft_id for item in ordered),
+            image_references=tuple(
+                artifact.safe_reference() for artifact in image_artifacts
+            ),
+        )
 
 
 __all__ = [

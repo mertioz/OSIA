@@ -96,7 +96,7 @@ def _single_flight_policy_call(single_flight, tool_name, arguments):
     )
 
 
-def test_same_turn_duplicate_read_document_single_flight_fans_out_and_final(
+def test_same_turn_repeated_document_reads_each_dispatch_and_have_one_final(
     monkeypatch,
 ):
     document_id = "doc_" + "d" * 32
@@ -136,32 +136,33 @@ def test_same_turn_duplicate_read_document_single_flight_fans_out_and_final(
     visible = []
     final = agent.run("Read the synthetic PDF.", on_sentence=visible.append)
 
-    assert dispatches == [{"path": r"C:\Synthetic\same.pdf"}]
+    assert dispatches == [{"path": r"C:\Synthetic\same.pdf"}] * 2
     assert final == "One canonical final response."
     assert visible == [final]
     assert len(feedback_frames) == 1
-    assert feedback_frames[0].count("Tool read_document result:") == 2
+    assert feedback_frames[0].count("read_document completed. Output follows:") == 2
     assert feedback_frames[0].count(document_id) == 2
 
-    # Result fan-out is per provider call identity; the identity never enters
-    # the canonical execution key or the dispatcher's validated arguments.
+    # WOR-305: separate provider calls remain independent even when their
+    # normalized arguments and resulting references happen to be identical.
     single_flight = agent_module._SameTurnDocumentSingleFlight()
     provider_results = {}
     for tool_call_id in ("call_read_a", "call_read_b"):
-        record, _reused, _normalized = _single_flight_policy_call(
+        record, reused, _normalized = _single_flight_policy_call(
             single_flight,
             "read_document",
             {"path": r"C:\Synthetic\identity.pdf"},
         )
+        assert record.dispatched and not reused
         provider_results[tool_call_id] = record.result
     assert set(provider_results) == {"call_read_a", "call_read_b"}
     assert provider_results["call_read_a"] == provider_results["call_read_b"]
     assert json.loads(provider_results["call_read_a"])["artifact_id"] == document_id
-    assert dispatches[-1] == {"path": r"C:\Synthetic\identity.pdf"}
-    assert len(dispatches) == 2
+    assert dispatches[-2:] == [{"path": r"C:\Synthetic\identity.pdf"}] * 2
+    assert len(dispatches) == 4
 
 
-def test_same_turn_duplicate_query_document_dispatches_once(monkeypatch):
+def test_normalized_query_document_arguments_do_not_merge_provider_requests(monkeypatch):
     document_id = "doc_" + "e" * 32
     dispatches = []
     monkeypatch.setitem(
@@ -188,14 +189,14 @@ def test_same_turn_duplicate_query_document_dispatches_once(monkeypatch):
         )
         provider_results[tool_call_id] = record.result
         assert normalized["max_chars"] == 8_000
-        assert reused is (tool_call_id == "call_query_b")
+        assert record.dispatched and not reused
 
     assert dispatches == [{
         "document_id": document_id,
         "operation": "search",
         "query": "OMEGA-91",
         "max_chars": 8_000,
-    }]
+    }] * 2
     assert set(provider_results) == {"call_query_a", "call_query_b"}
     assert provider_results["call_query_a"] == provider_results["call_query_b"]
 
@@ -293,9 +294,9 @@ def test_document_single_flight_excludes_other_and_preserves_unknown(monkeypatch
         )
         for _ in range(2)
     ]
-    assert len(terminal_calls) == 1
+    assert len(terminal_calls) == 2
     assert [reused for _record, reused, _normalized in terminal_records] == [
-        False, True,
+        False, False,
     ]
     for record, _reused, _normalized in terminal_records:
         assert record.result == terminal_error
@@ -303,8 +304,8 @@ def test_document_single_flight_excludes_other_and_preserves_unknown(monkeypatch
         assert record.timed_out is False
     assert terminal_records[0][0].dispatched is True
     assert terminal_records[0][0].attempts == 1
-    assert terminal_records[1][0].dispatched is False
-    assert terminal_records[1][0].attempts == 0
+    assert terminal_records[1][0].dispatched is True
+    assert terminal_records[1][0].attempts == 1
 
     rejected = agent_module._execute_tool_with_policy(
         "read_document", {"path": "relative.pdf"}, lang="en",
@@ -317,7 +318,7 @@ def test_document_single_flight_excludes_other_and_preserves_unknown(monkeypatch
     ))
 
 
-def test_concurrent_duplicate_document_calls_share_one_in_flight_execution(
+def test_concurrent_document_requests_are_independent_dispatches(
     monkeypatch,
 ):
     document_id = "doc_" + "1" * 32
@@ -355,8 +356,9 @@ def test_concurrent_duplicate_document_calls_share_one_in_flight_execution(
         first_record, first_reused, _ = first.result(timeout=3)
         second_record, second_reused, _ = second.result(timeout=3)
 
-    assert dispatch_count == 1
-    assert sorted((first_reused, second_reused)) == [False, True]
+    assert dispatch_count == 2
+    assert not first_reused and not second_reused
+    assert first_record.dispatched and second_record.dispatched
     assert first_record.result == second_record.result
     assert json.loads(first_record.result)["artifact_id"] == document_id
 
