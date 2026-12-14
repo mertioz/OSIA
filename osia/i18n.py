@@ -1121,6 +1121,16 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
               "pago.",
     },
     # — Conversations panel —
+    "conversations.loading": {
+        "en": "Loading conversations…", "fr": "Chargement des conversations…",
+        "zh": "正在加载对话…", "ja": "会話を読み込んでいます…",
+        "de": "Unterhaltungen werden geladen…", "es": "Cargando conversaciones…",
+    },
+    "conversations.load_failed": {
+        "en": "Couldn’t load conversations. Retrying…", "fr": "Lecture impossible. Nouvel essai…",
+        "zh": "无法加载对话，正在重试…", "ja": "読み込めません。再試行しています…",
+        "de": "Laden fehlgeschlagen. Neuer Versuch…", "es": "Error al cargar. Reintentando…",
+    },
     "conversations.empty": {
         "en": "No conversations",
         "fr": "Aucune conversation",
@@ -3362,7 +3372,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "settings.memory_sub": {
         "en": "Local memories",
-        "fr": "Mémoires locales",
+        "fr": "Souvenirs locaux",
         "de": "Lokale Erinnerungen",
         "es": "Recuerdos locales",
         "ja": "ローカルメモリ",
@@ -3370,11 +3380,267 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "settings.memory_desc": {
         "en": "Local memories OSIA uses to personalize actions and responses.",
-        "fr": "Souvenirs locaux qu'OSIA utilise pour personnaliser ses actions et ses réponses.",
+        "fr": "OSIA utilise ces souvenirs stockés sur le PC pour adapter ses actions et ses réponses.",
         "de": "OSIA verwendet lokal gespeicherte Erinnerungen, um Aktionen und Antworten an Sie anzupassen.",
         "es": "OSIA utiliza los recuerdos guardados en este equipo para personalizar sus acciones y respuestas.",
         "ja": "OSIA はこの PC に保存したメモリを使い、操作や回答をあなたに合わせます。",
         "zh": "OSIA 会使用本地保存的记忆，为你提供个性化的操作和回答。",
+    },
+    "settings.memory.route": {
+        "en": "Shortcut path",
+        "fr": "Accès",
+        "de": "Ziel",
+        "es": "Destino",
+        "ja": "アクセス先",
+        "zh": "访问路径"
+    },
+    "settings.memory.preference": {
+        "en": "Preference",
+        "fr": "Préférence",
+        "de": "Vorliebe",
+        "es": "Preferencia",
+        "ja": "好み",
+        "zh": "偏好"
+    },
+    "settings.memory.fact": {
+        "en": "Fact",
+        "fr": "Information",
+        "de": "Information",
+        "es": "Información",
+        "ja": "情報",
+        "zh": "信息"
+    },
+    "settings.memory.workflow": {
+        "en": "Workflow",
+        "fr": "Procédure",
+        "de": "Ablauf",
+        "es": "Procedimiento",
+        "ja": "手順",
+        "zh": "工作流程"
+    },
+    "settings.memory.contact": {
+        "en": "Contact",
+        "fr": "Contact",
+        "de": "Kontakt",
+        "es": "Contacto",
+        "ja": "連絡先",
+        "zh": "联系人"
+    },
+    "settings.memory.shortcut": {
+        "en": "Shortcut",
+        "fr": "Raccourci",
+        "de": "Verknüpfung",
+        "es": "Atajo",
+        "ja": "ショートカット",
+        "zh": "快捷方式"
+    },
+    "settings.memory.app": {
+        "en": "Application",
+        "fr": "Application",
+        "de": "Anwendung",
+        "es": "Aplicación",
+        "ja": "アプリ",
+        "zh": "应用"
+    },
+    "settings.memory.site": {
+        "en": "Website",
+        "fr": "Site web",
+        "de": "Website",
+        "es": "Sitio web",
+        "ja": "ウェブサイト",
+        "zh": "网站"
+    },
+    "settings.memory.deep_link": {
+        "en": "App link",
+        "fr": "Lien d’application",
+        "de": "App-Link",
+        "es": "Enlace de aplicación",
+        "ja": "アプリリンク",
+        "zh": "应用链接"
+    },
+    "settings.memory.folder": {
+        "en": "Folder",
+        "fr": "Dossier",
+        "de": "Ordner",
+        "es": "Carpeta",
+        "ja": "フォルダ",
+        "zh": "文件夹"
+    },
+    "settings.memory.file": {
+        "en": "File",
+        "fr": "Fichier",
+        "de": "Datei",
+        "es": "Archivo",
+        "ja": "ファイル",
+        "zh": "文件"
+    },
+    "settings.memory.game": {
+        "en": "Game",
+        "fr": "Jeu",
+        "de": "Spiel",
+        "es": "Juego",
+        "ja": "ゲーム",
+        "zh": "游戏"
+    },
+    "settings.memory.user": {
+        "en": "Personal",
+        "fr": "Personnel",
+        "de": "Persönlich",
+        "es": "Personal",
+        "ja": "個人",
+        "zh": "个人"
+    },
+    "settings.memory.other": {
+        "en": "Other",
+        "fr": "Autre",
+        "de": "Sonstiges",
+        "es": "Otro",
+        "ja": "その他",
+        "zh": "其他"
+    },
+    "settings.memory.path": {
+        "en": "File path",
+        "fr": "Chemin",
+        "de": "Pfad",
+        "es": "Ruta",
+        "ja": "パス",
+        "zh": "路径"
+    },
+    "settings.memory.url": {
+        "en": "Web address",
+        "fr": "Adresse web",
+        "de": "Webadresse",
+        "es": "Dirección web",
+        "ja": "ウェブアドレス",
+        "zh": "网址"
+    },
+    "settings.memory.uri": {
+        "en": "Link",
+        "fr": "Lien",
+        "de": "Link",
+        "es": "Enlace",
+        "ja": "リンク",
+        "zh": "链接"
+    },
+    "settings.memory.steam_appid": {
+        "en": "Steam app ID",
+        "fr": "Identifiant Steam",
+        "de": "Steam-App-ID",
+        "es": "ID de Steam",
+        "ja": "Steam アプリ ID",
+        "zh": "Steam 应用 ID"
+    },
+    "settings.memory.text": {
+        "en": "Text",
+        "fr": "Texte",
+        "de": "Text",
+        "es": "Texto",
+        "ja": "テキスト",
+        "zh": "文本"
+    },
+    "settings.memory.steps": {
+        "en": "Steps",
+        "fr": "Étapes",
+        "de": "Schritte",
+        "es": "Pasos",
+        "ja": "ステップ",
+        "zh": "步骤"
+    },
+    "settings.memory.expired": {
+        "en": "Expired",
+        "fr": "Expiré",
+        "de": "Abgelaufen",
+        "es": "Caducado",
+        "ja": "期限切れ",
+        "zh": "已过期"
+    },
+    "settings.memory.search": {
+        "en": "Search memories",
+        "fr": "Rechercher un souvenir",
+        "de": "Erinnerungen suchen",
+        "es": "Buscar recuerdos",
+        "ja": "メモリを検索",
+        "zh": "搜索记忆"
+    },
+    "settings.memory.no_match": {
+        "en": "No matching memories",
+        "fr": "Aucun souvenir correspondant",
+        "de": "Keine passenden Erinnerungen",
+        "es": "No hay recuerdos coincidentes",
+        "ja": "該当するメモリはありません",
+        "zh": "没有匹配的记忆"
+    },
+    "settings.memory.conflict": {
+        "en": "This memory changed on the PC. Check the latest version before trying again.",
+        "fr": "La mémoire a changé sur le PC. Vérifiez la dernière version avant de réessayer.",
+        "de": "Der Speicher wurde auf dem PC geändert. Prüfe vor dem nächsten Versuch den aktuellen Stand.",
+        "es": "La memoria ha cambiado en el PC. Revisa la versión actual antes de volver a intentarlo.",
+        "ja": "PC 側でメモリが変更されました。最新の内容を確認してからやり直してください。",
+        "zh": "电脑上的记忆已更改。请先检查最新内容，再重试。"
+    },
+    "settings.memory.invalid": {
+        "en": "Check the title, key and value format.",
+        "fr": "Vérifiez le titre, la clé et le format de la valeur.",
+        "de": "Prüfe Titel, Schlüssel und Wertformat.",
+        "es": "Revisa el título, la clave y el formato del valor.",
+        "ja": "タイトル、キー、値の形式を確認してください。",
+        "zh": "请检查标题、键和值的格式。"
+    },
+    "settings.memory.secret": {
+        "en": "Remove passwords, tokens and API keys before saving.",
+        "fr": "Retirez les mots de passe, jetons et clés API avant d’enregistrer.",
+        "de": "Entferne vor dem Speichern Passwörter, Token und API-Schlüssel.",
+        "es": "Quita las contraseñas, los tokens y las claves de API antes de guardar.",
+        "ja": "パスワード、トークン、API キーを削除してから保存してください。",
+        "zh": "请先移除密码、令牌和 API 密钥再保存。"
+    },
+    "settings.memory.load_failed": {
+        "en": "Couldn’t load the memories. Refresh to try again.",
+        "fr": "Chargement impossible. Actualisez pour réessayer.",
+        "de": "Erinnerungen konnten nicht geladen werden. Aktualisiere die Liste.",
+        "es": "No se pudieron cargar los recuerdos. Actualiza la lista.",
+        "ja": "メモリを読み込めません。更新してください。",
+        "zh": "无法加载记忆，请刷新重试。"
+    },
+    "settings.memory.steps_hint": {
+        "en": "Enter one step per line.",
+        "fr": "Saisissez une étape par ligne.",
+        "de": "Ein Schritt pro Zeile.",
+        "es": "Escribe un paso por línea.",
+        "ja": "1 行に 1 つの手順を入力します。",
+        "zh": "每行输入一个步骤。"
+    },
+    "settings.memory.add": {
+        "en": "Add",
+        "fr": "Ajouter",
+        "de": "Hinzufügen",
+        "es": "Añadir",
+        "ja": "追加",
+        "zh": "添加"
+    },
+    "settings.memory.new": {
+        "en": "New memory",
+        "fr": "Nouveau souvenir",
+        "de": "Neue Erinnerung",
+        "es": "Nuevo recuerdo",
+        "ja": "新しいメモリ",
+        "zh": "新建记忆"
+    },
+    "settings.memory.more": {
+        "en": "Show more",
+        "fr": "Afficher la suite",
+        "de": "Mehr anzeigen",
+        "es": "Mostrar más",
+        "ja": "さらに表示",
+        "zh": "显示更多"
+    },
+    "settings.memory.loading": {
+        "en": "Loading…",
+        "fr": "Chargement…",
+        "de": "Wird geladen…",
+        "es": "Cargando…",
+        "ja": "読み込み中…",
+        "zh": "加载中…"
     },
     "settings.memory_refresh": {
         "en": "Refresh",

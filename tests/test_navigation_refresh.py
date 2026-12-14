@@ -72,6 +72,77 @@ def test_reused_rows_still_receive_new_nonvisual_snapshot_metadata(panel):
     assert widget.conversation_snapshot()["items"][0]["control_disabled"] is True
 
 
+def test_hidden_initial_selection_and_language_change_do_not_load_history(monkeypatch):
+    reads = []
+    monkeypatch.setattr(ui.conversations, "conversation_snapshot", lambda: reads.append(True))
+    widget = ui._ConversationsPanel()
+    try:
+        widget.set_active(None)
+        widget._retranslate()
+        assert not reads and not widget._row_widgets and not widget._poll_timer.isActive()
+        widget.show()
+        assert widget._poll_timer.isActive()
+        widget.hide()
+        assert not widget._poll_timer.isActive()
+    finally:
+        dispose(widget)
+
+
+def test_one_rename_preserves_unrelated_rows_and_observes_clock_changes(panel, monkeypatch):
+    widget, snapshot = panel
+    before = dict(widget._row_widgets)
+    snapshot["items"][12]["title"] = "Meeting notes"
+    widget._accept_polled_snapshot(deepcopy(snapshot))
+    assert widget._row_widgets["12"].accessibleName() == "Meeting notes"
+    assert all(row is widget._row_widgets[key] for key, row in before.items() if key != "12")
+    previous = widget._row_clock_12h
+    monkeypatch.setattr(ui.timefmt, "use_12h", lambda: not previous)
+    widget._accept_polled_snapshot(deepcopy(snapshot))
+    assert widget._row_clock_12h != previous
+    assert ("PM" in widget._row_widgets["12"]._metadata) != previous
+
+
+@pytest.mark.parametrize("with_project", [True, False])
+def test_large_history_scroll_jump_and_offscreen_mutations(panel, with_project):
+    widget, snapshot = panel
+    if not with_project:
+        snapshot["folders"] = []
+    snapshot["items"] = [
+        {**snapshot["items"][0], "id": str(index), "title": f"Chat {index}"}
+        for index in range(1000)
+    ]
+    widget.refresh(snapshot=snapshot)
+    QTest.qWait(60)
+    assert len(widget._row_widgets) < 100
+    assert widget.visible_conversation_ids() == [str(i) for i in range(1000)]
+    widget.set_active("999")
+    snapshot["items"][-1]["title"] = "Recently renamed"
+    widget.refresh(snapshot=snapshot)
+    widget.set_optimistic_hidden(["998"], True)
+    bar = widget._scroll.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    QTest.qWait(120)
+    assert "998" not in widget._row_widgets
+    assert widget._row_widgets["999"].accessibleName() == "Recently renamed"
+    assert widget._row_widgets["999"].property("active")
+    assert len(widget._row_widgets) < 120
+    assert "998" not in widget.visible_conversation_ids()
+    assert widget._row_widgets["999"].visibleRegion().isEmpty() is False
+    widget.set_optimistic_hidden(["998"], False, snapshot=snapshot)
+    QTest.qWait(120)
+    assert "998" in widget.visible_conversation_ids()
+    assert widget._row_widgets["998"].isVisible()
+    widget.set_optimistic_hidden([str(i) for i in range(1000)], True)
+    QTest.qWait(60)
+    assert not widget.visible_conversation_ids()
+    assert not widget._pending_pages
+    if with_project:
+        assert widget._folder_widgets["project"].isVisible()
+    else:
+        assert widget._empty_label.isVisible()
+    assert bar.maximum() == 0
+
+
 @pytest.mark.parametrize("field,value", [
     ("title", "Renamed"), ("message_count", 72),
     ("updated_at", "2026-11-18T15:30:00"), ("folder_id", "project"),

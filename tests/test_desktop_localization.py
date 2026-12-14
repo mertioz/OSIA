@@ -35,6 +35,32 @@ def test_desktop_catalogue_has_all_languages_and_preserves_format_fields():
 
 
 @pytest.mark.parametrize("language", i18n.LANGUAGES)
+def test_guide_reflows_when_resized_after_a_long_caption(language, tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(i18n, "_current_lang", language)
+    dialog = OnboardingDialog(state_path=tmp_path / "guide.json")
+    try:
+        dialog.show()
+        for index in (6, 11, 12, 0):
+            dialog._index = index
+            dialog._render()
+            for width, height in ((720, 480), (440, 330), (600, 390), (445, 335)):
+                dialog.resize(width, height)
+                app.processEvents()
+                assert dialog._illustration.height() > 0
+                assert dialog._illustration.geometry().bottom() < dialog._title.geometry().top()
+                for label in (dialog._caption, dialog._title):
+                    assert label.heightForWidth(label.width()) <= label.height()
+                    assert label.geometry().right() < dialog._next.geometry().left()
+                assert dialog._caption.geometry().bottom() < dialog.height()
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+
+
+@pytest.mark.parametrize("language", i18n.LANGUAGES)
 def test_localized_guide_moves_in_both_directions_without_writing_settings(
     language, tmp_path, monkeypatch,
 ):

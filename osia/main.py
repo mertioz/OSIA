@@ -90,6 +90,7 @@ _SERVER_CONVERSATION_CHANGED_URL = (
 _SERVER_MOBILE_CATALOGUE_URL = (
     "http://127.0.0.1:8765/internal/mobile_catalogue_changed"
 )
+_SERVER_MEMORY_URL = "http://127.0.0.1:8765/internal/memory_changed"
 _SERVER_DESKTOP_SETTINGS_URL = "http://127.0.0.1:8765/internal/desktop_settings_changed"
 _SERVER_CHATGPT_ACCOUNT_URL = (
     "http://127.0.0.1:8765/internal/chatgpt_account_changed"
@@ -1880,6 +1881,7 @@ def wake_mode(startup=None, maintenance=None):
         set_model_selection,
         set_setting,
     )
+    from osia.memory import MEMORY_FILE, add_memory_change_listener
     from osia.models import discover_models_async
     from osia.cron import CronManager
     from osia.heartbeat import HeartbeatMonitor
@@ -5032,8 +5034,7 @@ def wake_mode(startup=None, maintenance=None):
     )
     context_meter_timer.timeout.connect(_sync_wake_setting)
 
-    # Initial population â€” no active conversation yet; the panel shows the
-    # stored list (or its "No conversations" placeholder when empty).
+    # Bind the initial selection. The history panel loads on first open.
     popup.refresh_conversations(None)
     discover_models_async(
         lambda remote: bridge.remote_models_signal.emit(remote)
@@ -5220,6 +5221,10 @@ def wake_mode(startup=None, maintenance=None):
             _notify_mobile_state_changed(url, "desktop-settings")
 
     unsubscribe_paired_settings = add_setting_change_listener(notify_paired_settings)
+    unsubscribe_paired_memory = add_memory_change_listener(
+        lambda _snapshot: _notify_mobile_state_changed(_SERVER_MEMORY_URL, "memory"),
+        path=MEMORY_FILE,
+    )
     def _tool_attempt_lifecycle_tick(expected_interval: float) -> None:
         try:
             from osia.tool_attempts import get_tool_attempt_coordinator
@@ -5339,6 +5344,7 @@ def wake_mode(startup=None, maintenance=None):
             cron_manager.stop,
             unsubscribe_cron_wake,
             unsubscribe_paired_settings,
+            unsubscribe_paired_memory,
             heartbeat_monitor.stop,
         ]
         if stop_manual_hotkey:

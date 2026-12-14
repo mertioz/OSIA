@@ -27,6 +27,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from osia.utils.atomic_json import publish_json, staged_json
+
 # ── Storage layout ─────────────────────────────────────────────────────────
 
 CONVERSATIONS_DIR = Path.home() / ".osia" / "conversations"
@@ -625,33 +627,9 @@ def _folder_state_path() -> Path:
 
 
 def _write_atomic(path: Path, data: dict) -> None:
-    """Write JSON atomically — temp file + rename so a crashed write
-    never leaves a half-finished file behind.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(
-        f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-    )
-    try:
-        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-        if os.name != "nt":
-            try:
-                directory_fd = os.open(path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
-            except OSError:
-                pass
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+    """Atomically publish a complete conversation or folder revision."""
+    with staged_json(path, data, sort_keys=False) as temporary:
+        publish_json(temporary, path)
 
 
 def _next_revision(conv: dict) -> int:

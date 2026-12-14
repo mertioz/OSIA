@@ -304,6 +304,7 @@ class GuideSlideshowDialog(QDialog):
         outer.addWidget(self._illustration, 1)
 
         footer = QHBoxLayout()
+        self._footer = footer
         footer.setSpacing(20)
         copy = QVBoxLayout()
         copy.setSpacing(5)
@@ -345,6 +346,7 @@ class GuideSlideshowDialog(QDialog):
         self._step_label.setText(f"{self._index + 1:02d} / {self.SLIDE_COUNT:02d}")
         self._title.setText(title)
         self._caption.setText(caption)
+        self._fit_copy()
         self._illustration.set_step(self._index)
         self._illustration.setAccessibleName(title)
         self._illustration.setAccessibleDescription(caption)
@@ -356,6 +358,23 @@ class GuideSlideshowDialog(QDialog):
             shortcuts += f" · {i18n.t('guide.previous')} (←)"
         self._next.setAccessibleDescription(shortcuts)
         self._next.setToolTip(shortcuts)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_next"):
+            self._fit_copy()
+
+    def _fit_copy(self) -> None:
+        """Reserve the measured text height before scaling the illustration."""
+        compact = self.width() < 540 or self.height() < 390
+        layout = self.layout()
+        margins = (20, 12, 16, 14) if compact else (32, 24, 28, 26)
+        layout.setContentsMargins(*margins)
+        layout.setSpacing(8 if compact else 16)
+        self._footer.setSpacing(12 if compact else 20)
+        width = self.width() - margins[0] - margins[2] - self._footer.spacing() - self._next.width()
+        for label in (self._title, self._caption):
+            label.setMinimumHeight(max(0, label.heightForWidth(width)))
 
     def _retreat(self) -> None:
         if self._index > 0:

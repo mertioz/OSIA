@@ -131,10 +131,12 @@ from osia.legacy_uploads import (
     safe_legacy_display_name,
 )
 from osia.memory import (
+    MemoryConflictError,
     MemoryError as OsiaMemoryError,
     MemorySecretError,
     MemoryStore,
     MemoryValidationError,
+    default_store as default_memory_store,
 )
 from osia.server.text_coalescer import AssistantTextCoalescer
 from osia.turn_context import (
@@ -5610,27 +5612,64 @@ async def _broadcast_personality_config() -> None:
 
 
 def _memory_store() -> MemoryStore:
-    return MemoryStore()
+    return default_memory_store()
 
 
-def _memory_error_code(exc: Exception) -> str:
-    if isinstance(exc, (MemoryValidationError, MemorySecretError)):
-        return "validation_error"
-    if isinstance(exc, (OSError, OsiaMemoryError)):
-        return "storage_error"
-    return "unknown"
+def _handle_memory_request(msg: dict) -> dict | None:
+    """Apply one authenticated request on a worker, never echoing raw errors."""
+    operation = msg["type"]
+    write_id = msg.get("memory_write_id")
+    correlation = {}
+    if "memory_write_id" in msg:
+        if not isinstance(write_id, str) or not write_id or _clean_client_request_id(write_id) != write_id:
+            return {"type": "memory_error", "code": "validation_error", "message": "Invalid write ID"}
+        correlation = {"memory_write_id": write_id, "operation": operation}
 
+    def error(code: str, message: str) -> dict:
+        return {"type": "memory_error", "code": code, "message": message, **correlation}
 
-async def _send_memory_error(
-    channel: "_OutboundChannel",
-    code: str,
-    message: str,
-) -> None:
-    await channel.send_json({
-        "type": "memory_error",
-        "code": code,
-        "message": message,
-    })
+    try:
+        store = _memory_store()
+        if operation == "get_memory":
+            return {"type": "memory", "memory": store.export_snapshot()}
+        expected = msg.get("expected_updated_at")
+        if "expected_updated_at" in msg and (
+            not isinstance(expected, str) or not expected.strip() or len(expected) > 64
+        ):
+            return error("validation_error", "Invalid memory revision")
+        if operation == "upsert_memory":
+            entry = msg.get("entry")
+            if not isinstance(entry, dict):
+                return error("validation_error", "Invalid memory entry")
+            store.upsert_entry(entry, expected_updated_at=expected)
+        elif operation == "delete_memory":
+            entry_id = msg.get("id")
+            if not isinstance(entry_id, str) or not entry_id.strip():
+                return error("validation_error", "Missing memory ID")
+            if not store.delete_entry(entry_id, expected_updated_at=expected):
+                return error("not_found", "Memory no longer exists")
+        elif operation == "clear_memory":
+            store.clear(expected_updated_at=expected)
+        else:
+            return error("validation_error", "Invalid memory operation")
+    except MemoryConflictError:
+        return error("conflict", "Memory changed on the PC")
+    except MemorySecretError:
+        return error("secret_rejected", "Memory cannot contain credentials")
+    except MemoryValidationError:
+        return error("validation_error", "Invalid memory data")
+    except (OSError, OsiaMemoryError):
+        return error("storage_error", "Memory storage unavailable")
+    except Exception as exc:
+        print(f"[OSIA Server] memory request failed ({type(exc).__name__})")
+        return error("unknown", "Memory operation unavailable")
+
+    # The canonical change listener already delivers one snapshot to each
+    # connected client, including legacy clients. Only the writer gets a
+    # receipt. A refresh or a peer's change can never acknowledge this write.
+    if correlation:
+        return {"type": "memory_write_result", **correlation, "ok": True}
+    return None
 
 
 async def _broadcast_memory_updated(
@@ -5708,6 +5747,20 @@ async def internal_mobile_catalogue_changed(request: Request):
 
         request_remote_refresh(ready)
     return {"ok": True, "clients": len(_WS_CLIENTS)}
+
+
+@app.post("/internal/memory_changed")
+async def internal_memory_changed(request: Request):
+    """The desktop runs separately. Read the PC store, never a posted value."""
+    if not request.client or request.client.host not in ("127.0.0.1", "::1", "localhost"):
+        return {"ok": False, "error": "forbidden"}
+    if _WS_CLIENTS:
+        try:
+            snapshot = await asyncio.to_thread(_memory_store().export_snapshot)
+        except (OSError, OsiaMemoryError):
+            return {"ok": False, "error": "storage_error"}
+        await _broadcast_memory_updated(snapshot)
+    return {"ok": True}
 
 
 @app.post("/internal/desktop_settings_changed")
@@ -7671,22 +7724,26 @@ async def websocket_endpoint(ws: WebSocket):
             return
         loop.call_soon_threadsafe(_schedule_canonical_config_refresh, str(key))
 
+    memory_requests = asyncio.Lock()
+
+    async def _respond_memory(request: dict) -> None:
+        # Keep reads behind writes from this socket. A slow disk or a busy
+        # desktop writer must not delay heartbeat or Chat cancellation.
+        async with memory_requests:
+            response = await asyncio.to_thread(_handle_memory_request, request)
+            if authenticated and response is not None:
+                await out.send_json(response)
+
     def _memory_changed(memory: dict) -> None:
-        """Push PC-owned memory changes to this authenticated mobile client."""
         if not authenticated:
             return
 
-        async def send_snapshot() -> None:
-            try:
-                await out.send_json({"type": "memory_updated", "memory": memory})
-            except Exception:
-                pass
+        def send_snapshot() -> None:
+            if authenticated:
+                out.send_json_nowait({"type": "memory_updated", "memory": memory})
 
         try:
-            loop.call_soon_threadsafe(
-                lambda: asyncio.create_task(send_snapshot())
-                if authenticated else None
-            )
+            loop.call_soon_threadsafe(send_snapshot)
         except RuntimeError:
             pass
 
@@ -7833,7 +7890,9 @@ async def websocket_endpoint(ws: WebSocket):
         unsubscribe_setting_changes = add_setting_change_listener(
             _canonical_config_changed
         )
-        unsubscribe_memory_changes = add_memory_change_listener(_memory_changed)
+        unsubscribe_memory_changes = add_memory_change_listener(
+            _memory_changed, path=_memory_store().path,
+        )
         unsubscribe_account_changes = add_account_change_listener(_account_changed)
     except Exception as e:
         print(f"[OSIA Server] mobile catalogue change hooks unavailable: {e}")
@@ -9747,98 +9806,8 @@ async def websocket_endpoint(ws: WebSocket):
                     await out.send_json({"type": "status", "status": "error"})
                 continue
 
-            # --- Memory management (WOR-89, additive WS API) ---
-            if msg_type == "get_memory":
-                try:
-                    store = _memory_store()
-                    memory = store.load()
-                    await out.send_json({"type": "memory", "memory": memory})
-                    print(
-                        f"[OSIA Server] get_memory sent "
-                        f"({len(memory.get('entries', []))} entries)"
-                    )
-                except Exception as e:
-                    print(f"[OSIA Server] get_memory failed: {e}")
-                    traceback.print_exc()
-                    await _send_memory_error(
-                        out,
-                        _memory_error_code(e),
-                        str(e) or type(e).__name__,
-                    )
-                continue
-
-            if msg_type == "upsert_memory":
-                raw_entry = msg.get("entry")
-                if not isinstance(raw_entry, dict):
-                    await _send_memory_error(
-                        out,
-                        "validation_error",
-                        "entry must be an object",
-                    )
-                    continue
-                try:
-                    store = _memory_store()
-                    store.upsert_entry(raw_entry)
-                    memory = store.export_snapshot()
-                    print(
-                        f"[OSIA Server] upsert_memory saved "
-                        f"({len(memory.get('entries', []))} entries)"
-                    )
-                except Exception as e:
-                    print(f"[OSIA Server] upsert_memory failed: {e}")
-                    await _send_memory_error(
-                        out,
-                        _memory_error_code(e),
-                        str(e) or type(e).__name__,
-                    )
-                continue
-
-            if msg_type == "delete_memory":
-                raw_id = msg.get("id")
-                entry_id = raw_id.strip() if isinstance(raw_id, str) else ""
-                if not entry_id:
-                    await _send_memory_error(
-                        out,
-                        "validation_error",
-                        "id is required",
-                    )
-                    continue
-                try:
-                    store = _memory_store()
-                    if not store.delete_entry(entry_id):
-                        await _send_memory_error(
-                            out,
-                            "not_found",
-                            f"memory entry {entry_id!r} not found",
-                        )
-                        continue
-                    memory = store.export_snapshot()
-                    print(
-                        f"[OSIA Server] delete_memory removed {entry_id!r} "
-                        f"({len(memory.get('entries', []))} entries)"
-                    )
-                except Exception as e:
-                    print(f"[OSIA Server] delete_memory failed: {e}")
-                    await _send_memory_error(
-                        out,
-                        _memory_error_code(e),
-                        str(e) or type(e).__name__,
-                    )
-                continue
-
-            if msg_type == "clear_memory":
-                try:
-                    store = _memory_store()
-                    store.clear()
-                    memory = store.export_snapshot()
-                    print("[OSIA Server] clear_memory cleared all entries")
-                except Exception as e:
-                    print(f"[OSIA Server] clear_memory failed: {e}")
-                    await _send_memory_error(
-                        out,
-                        _memory_error_code(e),
-                        str(e) or type(e).__name__,
-                    )
+            if msg_type in ("get_memory", "upsert_memory", "delete_memory", "clear_memory"):
+                _schedule_socket_response(_respond_memory(msg))
                 continue
 
             # --- API-key status (mobile "Configure APIs & Providers" editor) ---

@@ -39,6 +39,7 @@ from osia.action_truth import (
     transition_action_truth,
 )
 from osia.config import CONFIG_DIR
+from osia.utils.atomic_json import publish_json, staged_json
 
 
 SCHEMA_VERSION = 1
@@ -1439,17 +1440,10 @@ class ToolAttemptStore:
     def _write_atomic(self, path: Path, value: Mapping[str, Any]) -> None:
         self._prepare_action_outbox(value)
         operation_id = "atomic_replace_" + uuid.uuid4().hex
-        tmp = path.with_name(
-            f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        )
-        try:
-            with tmp.open("w", encoding="utf-8", newline="\n") as handle:
-                json.dump(value, handle, ensure_ascii=False, sort_keys=True, indent=2)
-                handle.flush()
-                os.fsync(handle.fileno())
+        with staged_json(path, value) as tmp:
             closed_at = time.perf_counter()
             try:
-                os.replace(tmp, path)
+                publish_json(tmp, path)
             except OSError as exc:
                 try:
                     diagnostic = self._replace_failure_diagnostic(
@@ -1484,25 +1478,11 @@ class ToolAttemptStore:
                 except Exception:
                     pass
                 raise
-            if os.name != "nt":
-                try:
-                    directory_fd = os.open(path.parent, os.O_RDONLY)
-                    try:
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
-                except OSError:
-                    pass
             try:
                 self._publish_action_outbox(value)
             except Exception:
                 # The embedded outbox is already durable in the canonical
                 # attempt file; startup/live drains can publish it later.
-                pass
-        finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
                 pass
 
     def _path(self, attempt_id: str) -> Path:

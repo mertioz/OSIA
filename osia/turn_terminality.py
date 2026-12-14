@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 from osia.config import CONFIG_DIR
+from osia.utils.atomic_json import publish_json, staged_json
 
 
 class TerminalState(str, Enum):
@@ -793,42 +794,15 @@ class TurnTerminalityController:
 
     def _persist(self) -> None:
         self._state["updated_at"] = _now()
-        self._root.mkdir(parents=True, exist_ok=True)
-        temporary = self._path.with_name(
-            self._path.name + f".{os.getpid()}.{secrets.token_hex(6)}.tmp"
-        )
-        try:
-            temporary.write_text(
-                json.dumps(self._state, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
-                encoding="utf-8",
-            )
-            for delay in (0.02, 0.05, 0.10, 0.20, None):
-                try:
-                    os.replace(temporary, self._path)
-                    if self._state.get("terminal_state") in TERMINAL_STATES:
-                        try:
-                            from osia.desktop_activity import finish_desktop_intent
-
-                            finish_desktop_intent(self.turn_id)
-                        except Exception:
-                            pass  # optional decoration is never terminal authority
-                    return
-                except PermissionError as exc:
-                    # A Windows reader can briefly deny replacement of the
-                    # same file. Retry the atomic write while its owner holds
-                    # the existing turn locks.
-                    if (
-                        delay is None or sys.platform != "win32"
-                        or getattr(exc, "winerror", None) not in (5, 32, 33)
-                    ):
-                        raise
-                    time.sleep(delay)
-        except BaseException:
+        with staged_json(self._path, self._state, compact=True) as temporary:
+            publish_json(temporary, self._path)
+        if self._state.get("terminal_state") in TERMINAL_STATES:
             try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+                from osia.desktop_activity import finish_desktop_intent
+
+                finish_desktop_intent(self.turn_id)
+            except Exception:
+                pass  # Optional decoration is never terminal authority.
 
     @contextmanager
     def _process_lock(self):

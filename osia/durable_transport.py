@@ -23,6 +23,7 @@ from enum import Enum
 from typing import Any, Callable, Iterable, Mapping
 
 from osia.config import CONFIG_DIR
+from osia.utils.atomic_json import publish_json, staged_json
 
 
 SCHEMA_VERSION = 1
@@ -269,24 +270,8 @@ class DurableTransportStore:
 
     @staticmethod
     def _write_atomic(path: Path, value: Mapping[str, Any]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(
-            path.name + f".{os.getpid()}.{secrets.token_hex(6)}.tmp"
-        )
-        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
-            json.dump(value, handle, ensure_ascii=False, sort_keys=True, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        if os.name != "nt":
-            try:
-                directory_fd = os.open(path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
-            except OSError:
-                pass
+        with staged_json(path, value) as temporary:
+            publish_json(temporary, path)
 
     @staticmethod
     def _read(path: Path) -> dict:

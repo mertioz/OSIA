@@ -36,7 +36,7 @@ import qrcode
 from PySide6.QtCore import (
     Qt, QEvent, Signal, Slot, QTimer, QPropertyAnimation, QEasingCurve, QPoint,
     QRect, QRectF, QPointF, QSize, QFileSystemWatcher, QVariantAnimation,
-    QParallelAnimationGroup, QUrl, QProcess, QThreadPool, QTime,
+    QParallelAnimationGroup, QUrl, QProcess, QThreadPool, QTime, QDate, QLocale,
 )
 from PySide6.QtGui import (
     QColor, QPainter, QFont, QPainterPath, QGuiApplication, QPen, QPixmap, QIcon,
@@ -58,7 +58,10 @@ from osia import personality
 from osia import legal
 from osia.agent import strip_tool_artifacts
 from osia.chat_screenshots import normalize_screenshots, screenshot_path, screenshot_preview
-from osia.memory import MemoryStore
+from osia.memory import (
+    MemoryConflictError, MemorySecretError, MemoryStore, MemoryValidationError,
+    default_store as default_memory_store,
+)
 from osia.models import (
     LOCAL_PROVIDERS, PROVIDERS, get_all_models_cached as get_all_models,
     provider_for_model_cached, refresh_local_models_async,
@@ -3087,6 +3090,8 @@ class _ConversationsPanel(QWidget):
         self._rendered_projection = None
         self._last_snapshot: dict | None = None
         self._row_widgets: dict[str, _ConvRow] = {}
+        self._ungrouped: dict[str, dict] = {}
+        self._pending_pages: dict[QWidget, list[str]] = {}
         self._folder_widgets: dict[str, _FolderRow] = {}
         self._folder_contents: dict[str, _FolderContents] = {}
         self._folder_members: dict[str, list[dict]] = {}
@@ -3161,6 +3166,11 @@ class _ConversationsPanel(QWidget):
         self._scroll_restore_timer = QTimer(self)
         self._scroll_restore_timer.setSingleShot(True)
         self._scroll_restore_timer.timeout.connect(self._restore_scroll)
+        self._page_fill = QTimer(self)
+        self._page_fill.setSingleShot(True)
+        self._page_fill.timeout.connect(self._fill_visible_pages)
+        scroll.verticalScrollBar().valueChanged.connect(self._schedule_page_fill)
+        scroll.verticalScrollBar().rangeChanged.connect(self._schedule_page_fill)
 
         # Re-translate the header + rebuild rows (so per-row labels re-translate)
         # on language change.
@@ -3169,7 +3179,16 @@ class _ConversationsPanel(QWidget):
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(750)
         self._poll_timer.timeout.connect(self.request_snapshot)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
         self._poll_timer.start()
+        self._schedule_page_fill()
+
+    def hideEvent(self, event) -> None:
+        self._poll_timer.stop()
+        self._page_fill.stop()
+        super().hideEvent(event)
 
     def _retranslate(self) -> None:
         self._title.setText(i18n.t("conversations.title"))
@@ -3177,7 +3196,10 @@ class _ConversationsPanel(QWidget):
         more_label = i18n.t("conversations.more_actions")
         self._more_btn.setToolTip(more_label)
         self._more_btn.setAccessibleName(more_label)
-        self.refresh(force=True)
+        # A change in the presentation does not require another disk scan.
+        self._rendered_projection = None
+        if self._last_snapshot is not None:
+            self.refresh(snapshot=self._last_snapshot)
 
     def show_notice(self, message: str) -> None:
         self._delete_notice.setText(message)
@@ -3189,7 +3211,7 @@ class _ConversationsPanel(QWidget):
             return
         self._active_id = conv_id
         if self._last_snapshot is None:
-            self.refresh()
+            self.request_snapshot()
             return
         # Selection only changes the previous and next rows. Looking through
         # every constructed row here makes conversation switching scale with
@@ -3222,14 +3244,22 @@ class _ConversationsPanel(QWidget):
             for conv_id in ids:
                 self._optimistic_restore_items.pop(conv_id, None)
                 self._optimistic_restore_order.pop(conv_id, None)
+                self._ungrouped.pop(conv_id, None)
                 row = self._row_widgets.pop(conv_id, None)
                 if row is not None:
                     row.setEnabled(False)
                     row.hide()
                     row.parentWidget().layout().removeWidget(row)
                     row.deleteLater()
-            if not self._row_widgets and not (self._last_snapshot or {}).get("folders"):
-                self._show_empty_label()
+            if not self._ungrouped:
+                for page in self._pending_pages:
+                    self._host_layout.removeWidget(page)
+                    page.hide()
+                    page.deleteLater()
+                self._pending_pages.clear()
+                if not (self._last_snapshot or {}).get("folders"):
+                    self._show_empty_label()
+            self._schedule_page_fill()
             self._update_folder_counts()
         else:
             self._optimistic_hidden_ids.difference_update(ids)
@@ -3307,6 +3337,10 @@ class _ConversationsPanel(QWidget):
         if not self.isVisible() or self._poll_in_flight:
             return
         self._poll_in_flight = True
+        if self._last_snapshot is None and self._empty_label is None:
+            self._show_empty_label()
+            self._empty_label.setText(i18n.t("conversations.loading"))
+            self._more_btn.setEnabled(False)
 
         def read():
             snapshot = None
@@ -3323,13 +3357,18 @@ class _ConversationsPanel(QWidget):
 
     def _accept_polled_snapshot(self, snapshot) -> None:
         self._poll_in_flight = False
-        if snapshot is None or not self.isVisible():
+        if not self.isVisible():
+            return
+        if snapshot is None:
+            if self._last_snapshot is None and self._empty_label is not None:
+                self._empty_label.setText(i18n.t("conversations.load_failed"))
             return
         if int(snapshot.get("snapshot_revision") or 0) < int(
             (self._last_snapshot or {}).get("snapshot_revision") or 0
         ):
             return
-        if self._snapshot_signature(snapshot) != self._last_signature:
+        if (self._snapshot_signature(snapshot) != self._last_signature
+                or getattr(self, "_row_clock_12h", None) != timefmt.use_12h()):
             self.refresh(snapshot=snapshot)
 
     def conversation_snapshot(self) -> dict:
@@ -3341,7 +3380,11 @@ class _ConversationsPanel(QWidget):
         }
 
     def visible_conversation_ids(self) -> list[str]:
-        return list(self._row_widgets)
+        # Deletion fallback uses the full displayed order, including offscreen
+        # conversations for which no Qt controls have been constructed yet.
+        return [
+            key for key in self._row_widgets if key not in self._ungrouped
+        ] + list(self._ungrouped)
 
     def _show_more_menu(self) -> None:
         menu = QMenu(self)
@@ -3555,8 +3598,78 @@ class _ConversationsPanel(QWidget):
                 row.setFocus(Qt.FocusReason.OtherFocusReason)
         self._scroll.verticalScrollBar().setValue(scroll_value)
 
-    def refresh(self, *, snapshot: dict | None = None, force: bool = False) -> None:
+    def _schedule_page_fill(self, *_args) -> None:
+        if self._pending_pages and self.isVisible():
+            self._page_fill.start(0)
+
+    def _fill_history_page(self, page: QWidget) -> None:
+        ids = self._pending_pages.pop(page)
+        layout = page.layout()
+        folders = (self._last_snapshot or {}).get("folders") or []
+        for key in ids:
+            item = self._ungrouped.get(key)
+            if item is None:
+                continue  # Hidden by an optimistic deletion since the read.
+            row = self._make_conversation(item, folders, indented=False)
+            self._row_widgets[key] = row
+            layout.addWidget(row)
+            row.show()
+        page.setMinimumHeight(0)
+        page.setMaximumHeight(16777215)
+        page.setVisible(bool(layout.count()))
+
+    def _fill_visible_pages(self) -> None:
+        if not self.isVisible():
+            return
+        # A page is a lightweight spacer until it nears the viewport. A jump
+        # to the end of a large profile skips all intervening controls.
+        viewport = self._scroll.viewport()
+        height = viewport.height()
+        for page in list(self._pending_pages):
+            y = page.mapTo(viewport, QPoint()).y()
+            if y < 2 * height and y + page.height() > -height:
+                self._fill_history_page(page)
+
+    def _refresh_changed_summaries(self, snapshot, previous_items, current_items) -> bool:
+        """Replace only changed rows if order and project membership are intact."""
+        if previous_items == current_items:
+            return True
+        if len(previous_items) != len(current_items):
+            return False
+        changes = []
+        for index, (old, new) in enumerate(zip(previous_items, current_items)):
+            if old == new:
+                continue
+            row = self._row_widgets.get(new[0])
+            if old[0] != new[0] or old[3] or new[3] or new[0] not in self._ungrouped:
+                return False
+            changes.append((index, row))
+        scroll = self._scroll.verticalScrollBar()
+        position = scroll.value()
+        for index, old in changes:
+            item = snapshot["items"][index]
+            self._ungrouped[item["id"]] = dict(item)
+            if old is None:
+                continue
+            row = self._make_conversation(item, snapshot.get("folders") or [], indented=False)
+            focus = QApplication.focusWidget()
+            focused = focus is old or (focus is not None and old.isAncestorOf(focus))
+            old.parentWidget().layout().replaceWidget(
+                old, row, Qt.FindChildOption.FindDirectChildrenOnly,
+            )
+            self._row_widgets[row._conv_id] = row
+            row.show()
+            if focused:
+                replacement = row.findChild(QPushButton, focus.objectName()) if focus is not old else row
+                (replacement or row).setFocus(Qt.FocusReason.OtherFocusReason)
+            old.hide()
+            old.deleteLater()
+        scroll.setValue(position)
+        return True
+
+    def refresh(self, *, snapshot: dict | None = None) -> None:
         snapshot = snapshot or conversations.conversation_snapshot()
+        self._more_btn.setEnabled(True)
         if (
             self._last_snapshot is not None
             and int(snapshot.get("snapshot_revision") or 0)
@@ -3580,12 +3693,11 @@ class _ConversationsPanel(QWidget):
         self._row_clock_12h = projection[-1]
         previous = self._rendered_projection
         signature = projection[0]
-        # A project toggle changes no titles, membership, order, or actions.
-        # Keep the existing widgets and only reveal that project's own rows.
-        if (not force and previous is not None and previous[1:] == projection[1:]
+        # A project toggle or a changed summary need not replace unrelated rows.
+        if (previous is not None and previous[1:] == projection[1:]
                 and self._active_id == self._rendered_active_id
-                and previous[0][2] == signature[2]
-                and [(f[:3], f[4:]) for f in previous[0][1]] == [(f[:3], f[4:]) for f in signature[1]]):
+                and [(f[:3], f[4:]) for f in previous[0][1]] == [(f[:3], f[4:]) for f in signature[1]]
+                and self._refresh_changed_summaries(snapshot, previous[0][2], signature[2])):
             self._last_snapshot = {
                 "items": [dict(item) for item in snapshot.get("items") or []],
                 "folders": [dict(item) for item in snapshot.get("folders") or []],
@@ -3615,6 +3727,9 @@ class _ConversationsPanel(QWidget):
             contents.cancel_fill()
         self._capture_scroll(snapshot)
         active_changed = self._active_id != self._rendered_active_id
+        self._page_fill.stop()
+        self._pending_pages.clear()
+        self._ungrouped.clear()
         while self._host_layout.count() > 1:
             item = self._host_layout.takeAt(0)
             w = item.widget()
@@ -3724,12 +3839,35 @@ class _ConversationsPanel(QWidget):
             label.setObjectName("folderSectionLabel")
             self._host_layout.insertWidget(insert_at, label)
             insert_at += 1
-        for conv in ungrouped:
-            row = self._make_conversation(conv, folders, indented=False)
-            self._host_layout.insertWidget(insert_at, row)
-            row.show()
-            register_conversation(row)
-            insert_at += 1
+        self._ungrouped = {conv["id"]: dict(conv) for conv in ungrouped}
+        page_size = 24
+        if len(ungrouped) <= 2 * page_size:
+            for conv in ungrouped:
+                row = self._make_conversation(conv, folders, indented=False)
+                self._host_layout.insertWidget(insert_at, row)
+                row.show()
+                register_conversation(row)
+                insert_at += 1
+        else:
+            ids = list(self._ungrouped)
+            spacing = self._host_layout.spacing()
+            for offset in range(0, len(ids), page_size):
+                page = QWidget(self._host)
+                page.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+                layout = QVBoxLayout(page)
+                layout.setContentsMargins(0, 0, 0, 0)
+                layout.setSpacing(spacing)
+                members = ids[offset:offset + page_size]
+                self._pending_pages[page] = members
+                if offset == 0:
+                    self._fill_history_page(page)
+                    row_height = self._row_widgets[members[0]].sizeHint().height()
+                else:
+                    page.setFixedHeight(len(members) * (row_height + spacing) - spacing)
+                self._host_layout.insertWidget(insert_at, page)
+                page.show()
+                insert_at += 1
+            self._schedule_page_fill()
         self._rendered_active_id = self._active_id
         self._rendered_projection = projection
         if self._scroll_value_to_restore is not None:
@@ -4896,16 +5034,30 @@ class _MemoryEditDialog(_PopoverDialog):
         self.saved_entry = None
 
         lay = self._card_layout
-        title = QLabel(i18n.t("settings.memory_edit_title"))
+        title = QLabel(i18n.t(
+            "settings.memory_edit_title" if entry.get("id") else "settings.memory.new"
+        ))
         title.setObjectName("dialogTitle")
         lay.addWidget(title)
+        lay.setSpacing(7)
+        scroll = QScrollArea()
+        scroll.setObjectName("memoryEditorScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        body = QWidget()
+        self._fields = QVBoxLayout(body)
+        self._fields.setContentsMargins(0, 0, 8, 0)
+        self._fields.setSpacing(6)
+        scroll.setWidget(body)
+        lay.addWidget(scroll)
 
-        self._type_combo = self._combo(self._TYPES, self._entry.get("type"))
+        self._type_combo = self._combo(self._TYPES, self._entry.get("type", "fact"))
         self._category_combo = self._combo(
-            self._CATEGORIES, self._entry.get("category")
+            self._CATEGORIES, self._entry.get("category", "user")
         )
         value = self._entry.get("value") if isinstance(self._entry.get("value"), dict) else {}
-        self._kind_combo = self._combo(self._KINDS, value.get("kind"))
+        self._kind_combo = self._combo(self._KINDS, value.get("kind", "text"))
 
         self._title_input = self._line(
             "settings.memory_field_title", self._entry.get("title", "")
@@ -4919,17 +5071,29 @@ class _MemoryEditDialog(_PopoverDialog):
 
         self._value_edit = QTextEdit()
         self._value_edit.setObjectName("mdEditor")
-        self._value_edit.setMinimumSize(320, 120)
+        self._value_edit.setMinimumSize(310, 105)
         data = value.get("data", "")
-        if isinstance(data, (dict, list)):
-            self._value_edit.setPlainText(
-                json.dumps(data, ensure_ascii=False, indent=2)
-            )
+        self._value_edit.setAcceptRichText(False)
+        if value.get("kind") == "steps" and isinstance(data, list) and all(
+            isinstance(item, str) and "\n" not in item for item in data
+        ):
+            initial = "\n".join(data)
+        elif isinstance(data, (dict, list)):
+            initial = json.dumps(data, ensure_ascii=False, indent=2)
         else:
-            self._value_edit.setPlainText(str(data or ""))
+            initial = str(data)
+        self._value_edit.setPlainText(initial)
+        self._original_value_text = self._value_edit.toPlainText()
+        self._kind_combo.currentIndexChanged.connect(self._set_value_hint)
+        self._set_value_hint()
         self._labeled_widget("settings.memory_field_value", self._value_edit)
+        available = self.screen().availableGeometry()
+        scroll.setMinimumWidth(min(348, available.width() - 54))
+        scroll.setMinimumHeight(min(body.minimumSizeHint().height() + 4,
+                                    max(120, available.height() - 190)))
 
         self._error = QLabel("")
+        self._error.setTextFormat(Qt.TextFormat.PlainText)
         self._error.setObjectName("providerSub")
         self._error.setWordWrap(True)
         self._error.setStyleSheet(
@@ -4955,7 +5119,7 @@ class _MemoryEditDialog(_PopoverDialog):
         combo = QComboBox()
         combo.setObjectName("voiceCombo")
         for value in values:
-            combo.addItem(value.replace("_", " "), value)
+            combo.addItem(i18n.t(f"settings.memory.{value}"), value)
         selected = str(current or "").strip().lower()
         for idx, value in enumerate(values):
             if value == selected:
@@ -4973,16 +5137,32 @@ class _MemoryEditDialog(_PopoverDialog):
     def _labeled_widget(self, label_key: str, widget: QWidget) -> None:
         label = QLabel(i18n.t(label_key))
         label.setObjectName("providerSub")
-        self._card_layout.addWidget(label)
-        self._card_layout.addWidget(widget)
+        label.setBuddy(widget)
+        widget.setAccessibleName(label.text())
+        self._fields.addWidget(label)
+        self._fields.addWidget(widget)
+
+    def _set_value_hint(self) -> None:
+        self._value_edit.setPlaceholderText(
+            i18n.t("settings.memory.steps_hint") if self._kind_combo.currentData() == "steps" else ""
+        )
 
     def _edited_value_data(self):
-        raw = self._value_edit.toPlainText().strip()
+        raw = self._value_edit.toPlainText()
         kind = self._kind_combo.currentData() or "text"
+        original = self._entry.get("value") or {}
+        if kind == original.get("kind") and raw == self._original_value_text:
+            return original.get("data")
+        raw = raw.strip()
         if kind == "steps":
-            if raw.startswith("[") or raw.startswith("{"):
-                return json.loads(raw)
+            if raw.startswith(("[", "{")):
+                data = json.loads(raw)
+                if not isinstance(data, (dict, list)):
+                    raise ValueError("Invalid steps")
+                return data
             return [line.strip() for line in raw.splitlines() if line.strip()]
+        if kind == original.get("kind") and isinstance(original.get("data"), (dict, list)):
+            return json.loads(raw)
         return raw
 
     def _on_save(self) -> None:
@@ -4996,15 +5176,21 @@ class _MemoryEditDialog(_PopoverDialog):
                 "kind": self._kind_combo.currentData() or "text",
                 "data": self._edited_value_data(),
             }
-            saved = MemoryStore().upsert_entry(updated)
-            if not MemoryStore().get_entry(saved["id"]):
-                raise RuntimeError("memory entry was not readable after save")
+            updated["source"] = "explicit_user"
+            store = default_memory_store()
+            saved = store.upsert_entry(updated, expected_updated_at=self._entry.get("updated_at"))
+            if not store.get_entry(saved["id"]):
+                raise MemoryConflictError()
             self.saved_entry = saved
             self.accept()
-        except Exception as exc:
-            self._error.setText(
-                i18n.t("settings.memory_save_failed", error=f": {exc}")
-            )
+        except MemoryConflictError:
+            self._error.setText(i18n.t("settings.memory.conflict"))
+        except MemorySecretError:
+            self._error.setText(i18n.t("settings.memory.secret"))
+        except (MemoryValidationError, ValueError):
+            self._error.setText(i18n.t("settings.memory.invalid"))
+        except Exception:
+            self._error.setText(i18n.t("settings.memory_save_failed", error=""))
 
 
 class _MemoryConfirmDialog(_PopoverDialog):
@@ -5459,6 +5645,7 @@ class _SettingsPanel(QWidget):
     local_models_refresh_requested = Signal()
     getting_started_requested = Signal()
     _shutdown_finished = Signal(bool)
+    _memory_ready = Signal(object)
 
     # Order AI provider cards appear in Section 1 (Ollama is keyless and shown
     # last as an info-only row).
@@ -5779,12 +5966,7 @@ class _SettingsPanel(QWidget):
         # WOR-198: reset only the independently owned right detail pane.
         self._settings_scroll.verticalScrollBar().setValue(0)
         self._detail_transition.start()
-        try:
-            key = self._settings_pages[row][0]
-        except Exception:
-            return
-        if key == "settings.cat.memory":
-            self._refresh_memory_entries()
+        self._watch_memory()
         self._watch_cron_settings()
 
     def _schedule_settings_detail_extent(self) -> None:
@@ -8056,46 +8238,94 @@ class _SettingsPanel(QWidget):
         l.setContentsMargins(14, 12, 14, 12)
         l.setSpacing(8)
 
-        self._memory_title = QLabel(i18n.t("settings.memory"))
+        self._memory_entries: list[dict] = []
+        self._memory_revision = None
+        self._memory_loading = False
+        self._memory_load_again = False
+        self._memory_limit = self._MEMORY_PAGE_SIZE
+        self._memory_ready.connect(self._apply_memory_snapshot)
+        self._memory_watch = QFileSystemWatcher(self)
+        self._memory_refresh = QTimer(self)
+        self._memory_refresh.setSingleShot(True)
+        self._memory_refresh.setInterval(90)
+        self._memory_refresh.timeout.connect(self._refresh_memory_entries)
+        self._memory_watch.fileChanged.connect(lambda _: self._memory_refresh.start())
+        self._memory_watch.directoryChanged.connect(lambda _: self._memory_refresh.start())
+
+        header = QHBoxLayout()
+        self._memory_title = QLabel(i18n.t("settings.memory_sub"))
         self._memory_title.setObjectName("sectionTitle")
         self._memory_title.setWordWrap(True)
-        self._memory_sub = QLabel(i18n.t("settings.memory_sub"))
-        self._memory_sub.setObjectName("sectionSub")
-        self._memory_sub.setWordWrap(True)
+        header.addWidget(self._memory_title, 1)
+        self._memory_add_btn = QPushButton(i18n.t("settings.memory.add"))
+        self._memory_add_btn.setObjectName("primaryBtn")
+        self._memory_add_btn.clicked.connect(lambda: self._on_memory_edit({}, self._memory_add_btn))
+        header.addWidget(self._memory_add_btn)
+        l.addLayout(header)
         self._memory_desc = QLabel(i18n.t("settings.memory_desc"))
         self._memory_desc.setObjectName("sectionDesc")
         self._memory_desc.setWordWrap(True)
-        l.addWidget(self._memory_title)
-        l.addWidget(self._memory_sub)
         l.addWidget(self._memory_desc)
 
+        self._memory_search = QLineEdit()
+        self._memory_search.setObjectName("keyInput")
+        self._memory_search.setClearButtonEnabled(True)
+        self._memory_search.setPlaceholderText(i18n.t("settings.memory.search"))
+        self._memory_search.setAccessibleName(self._memory_search.placeholderText())
+        self._memory_search.textChanged.connect(self._filter_memory_entries)
+        l.addWidget(self._memory_search)
+
         actions = QHBoxLayout()
-        actions.setSpacing(8)
         self._memory_refresh_btn = QPushButton(i18n.t("settings.memory_refresh"))
         self._memory_refresh_btn.setObjectName("ghostBtn")
-        self._memory_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._memory_refresh_btn.clicked.connect(self._refresh_memory_entries)
         self._memory_clear_btn = QPushButton(i18n.t("settings.memory_clear_all"))
         self._memory_clear_btn.setObjectName("memoryDangerAction")
-        self._memory_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._memory_clear_btn.setEnabled(False)
         self._memory_clear_btn.clicked.connect(self._on_memory_clear_all)
         actions.addWidget(self._memory_refresh_btn)
-        actions.addWidget(self._memory_clear_btn)
         actions.addStretch()
+        actions.addWidget(self._memory_clear_btn)
         l.addLayout(actions)
 
         self._memory_status = QLabel("")
+        self._memory_status.setTextFormat(Qt.TextFormat.PlainText)
         self._memory_status.setObjectName("providerSub")
         self._memory_status.setWordWrap(True)
+        self._memory_status.hide()
         l.addWidget(self._memory_status)
-
         host = QWidget()
         self._memory_entries_host = QVBoxLayout(host)
         self._memory_entries_host.setContentsMargins(0, 0, 0, 0)
         self._memory_entries_host.setSpacing(8)
         l.addWidget(host)
-        self._refresh_memory_entries()
+        self._memory_more = QPushButton(i18n.t("settings.memory.more"))
+        self._memory_more.setObjectName("ghostBtn")
+        self._memory_more.hide()
+        self._memory_more.clicked.connect(self._show_more_memories)
+        l.addWidget(self._memory_more)
+        for button in (self._memory_add_btn, self._memory_clear_btn,
+                       self._memory_more, self._memory_refresh_btn):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
         return wrap
+
+    _MEMORY_PAGE_SIZE = 16
+
+    def _watch_memory(self) -> None:
+        """Observe the atomic file only while the user is looking at it."""
+        if not hasattr(self, "_memory_watch"):
+            return
+        watcher = self._memory_watch
+        paths = watcher.files() + watcher.directories()
+        if paths:
+            watcher.removePaths(paths)
+        self._memory_refresh.stop()
+        if self._memory_search.isVisible():
+            self._refresh_memory_entries()
+
+    def _memory_message(self, message: str) -> None:
+        self._memory_status.setText(message)
+        self._memory_status.setVisible(bool(message))
 
     def _clear_memory_rows(self) -> None:
         while self._memory_entries_host.count():
@@ -8108,10 +8338,12 @@ class _SettingsPanel(QWidget):
     def _memory_value_preview(entry: dict, limit: int = 160) -> str:
         value = entry.get("value") if isinstance(entry.get("value"), dict) else {}
         data = value.get("data", "")
-        if isinstance(data, (dict, list)):
+        if isinstance(data, list) and all(isinstance(item, str) for item in data):
+            text = "  ›  ".join(data)
+        elif isinstance(data, (dict, list)):
             text = json.dumps(data, ensure_ascii=False, sort_keys=True)
         else:
-            text = str(data or "")
+            text = str(data)
         text = " ".join(text.split())
         if len(text) > limit:
             text = text[: limit - 1].rstrip() + "…"
@@ -8120,7 +8352,7 @@ class _SettingsPanel(QWidget):
     @staticmethod
     def _memory_sort_key(entry: dict) -> tuple[str, str, str]:
         return (
-            str(entry.get("last_used_at") or ""),
+            max(str(entry.get("last_used_at") or ""), str(entry.get("updated_at") or "")),
             str(entry.get("updated_at") or ""),
             str(entry.get("created_at") or ""),
         )
@@ -8131,25 +8363,96 @@ class _SettingsPanel(QWidget):
         return sorted(entries, key=cls._memory_sort_key, reverse=True)
 
     def _refresh_memory_entries(self) -> None:
-        if not hasattr(self, "_memory_entries_host"):
+        if not hasattr(self, "_memory_search") or not self._memory_search.isVisible():
             return
-        self._clear_memory_rows()
-        try:
-            entries = self._memory_entries_for_display()
-        except Exception as exc:
-            self._memory_status.setText(
-                i18n.t("settings.memory_save_failed", error=f": {exc}")
-            )
-            entries = []
-        self._memory_clear_btn.setEnabled(bool(entries))
-        if not entries:
-            empty = QLabel(i18n.t("settings.memory_empty"))
+        if self._memory_loading:
+            self._memory_load_again = True
+            return
+        self._memory_loading = True
+        self._memory_refresh.stop()
+        self._memory_refresh_btn.setEnabled(False)
+        if self._memory_revision is None:
+            self._memory_message(i18n.t("settings.memory.loading"))
+        # Re-arm after an atomic replacement or first creation.
+        store = default_memory_store()
+        watcher = self._memory_watch
+        path = store.path if store.path.is_file() else store.path.parent
+        paths = watcher.files() + watcher.directories()
+        if str(path) not in paths:
+            if paths:
+                watcher.removePaths(paths)
+            watcher.addPath(str(path))
+
+        def read():
+            try:
+                snapshot = store.export_snapshot()
+                snapshot["entries"].sort(key=_SettingsPanel._memory_sort_key, reverse=True)
+            except Exception:
+                snapshot = None
+            try:
+                self._memory_ready.emit(snapshot)
+            except RuntimeError:
+                pass  # The settings panel closed while the read was in flight.
+
+        QThreadPool.globalInstance().start(read)
+
+    @Slot(object)
+    def _apply_memory_snapshot(self, snapshot) -> None:
+        self._memory_loading = False
+        self._memory_refresh_btn.setEnabled(True)
+        repeat, self._memory_load_again = self._memory_load_again, False
+        if not self._memory_search.isVisible():
+            return
+        if snapshot is None:
+            self._memory_message(i18n.t("settings.memory.load_failed"))
+            self._memory_clear_btn.setEnabled(False)
+            self._memory_revision = None
+        elif self._memory_revision != snapshot["updated_at"]:
+            if self._memory_revision is None:
+                self._memory_message("")
+            self._memory_revision = snapshot["updated_at"]
+            self._memory_entries = snapshot["entries"]
+            self._render_memory_entries()
+        if repeat:
+            self._memory_refresh.start()
+
+    def _filter_memory_entries(self) -> None:
+        self._memory_limit = self._MEMORY_PAGE_SIZE
+        self._render_memory_entries()
+
+    def _show_more_memories(self) -> None:
+        self._memory_limit += self._MEMORY_PAGE_SIZE
+        self._render_memory_entries(append=True)
+
+    def _render_memory_entries(self, *, append: bool = False) -> None:
+        if not append:
+            self._clear_memory_rows()
+        query = self._memory_search.text().strip().casefold()
+        entries = self._memory_entries
+        if query:
+            entries = [
+                e for e in entries if any(
+                    query in str(e.get(field, "")).casefold()
+                    for field in ("title", "key", "tags")
+                ) or query in str(e["value"]["data"]).casefold()
+            ]
+        count = len(entries)
+        total = len(self._memory_entries)
+        label = f"{count}/{total}" if query else str(total)
+        self._memory_title.setText(f"{i18n.t('settings.memory_sub')}  ·  {label}")
+        self._memory_clear_btn.setEnabled(bool(total and not query and self._memory_revision))
+        self._memory_more.setVisible(count > self._memory_limit)
+        if not entries and self._memory_revision:
+            empty = QLabel(i18n.t("settings.memory.no_match" if query else "settings.memory_empty"))
             empty.setObjectName("providerSub")
             empty.setWordWrap(True)
             self._memory_entries_host.addWidget(empty)
-            return
-        for entry in entries:
+        start = self._memory_entries_host.count() if append else 0
+        self._memory_clock_12h = timefmt.use_12h()
+        self._memory_locale = QLocale(i18n.get_language())
+        for entry in entries[start:self._memory_limit]:
             self._memory_entries_host.addWidget(self._build_memory_row(entry))
+        self._schedule_settings_detail_extent()
 
     def _build_memory_row(self, entry: dict) -> QFrame:
         row = QFrame()
@@ -8160,6 +8463,7 @@ class _SettingsPanel(QWidget):
 
         top = QHBoxLayout()
         title = QLabel(str(entry.get("title") or entry.get("key") or "Memory"))
+        title.setTextFormat(Qt.TextFormat.PlainText)
         title.setObjectName("providerName")
         title.setWordWrap(True)
         top.addWidget(title, 1)
@@ -8174,25 +8478,37 @@ class _SettingsPanel(QWidget):
         delete_btn.setObjectName("memoryDangerAction")
         delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         delete_btn.clicked.connect(
-            lambda _=False, eid=entry.get("id"), b=delete_btn: self._on_memory_delete(eid, b)
+            lambda _=False, e=entry, b=delete_btn: self._on_memory_delete(e, b)
         )
         top.addWidget(edit_btn)
         top.addWidget(delete_btn)
         outer.addLayout(top)
 
-        meta_bits = [
-            f"{entry.get('type', 'fact')}/{entry.get('category', 'other')}",
-            str(entry.get("source") or "unknown"),
-        ]
-        stamp = entry.get("last_used_at") or entry.get("updated_at")
-        if stamp:
-            meta_bits.append(str(stamp))
+        edit_btn.setAccessibleName(f"{edit_btn.text()} · {title.text()}")
+        delete_btn.setAccessibleName(f"{delete_btn.text()} · {title.text()}")
+        meta_bits = [i18n.t(f"settings.memory.{entry['type']}")]
+        stamp = max(entry.get("last_used_at") or "", entry.get("updated_at") or "")
+        try:
+            local = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone()
+            day = self._memory_locale.toString(
+                QDate(local.year, local.month, local.day), QLocale.FormatType.ShortFormat
+            )
+            clock = timefmt.format_hm(local.hour, local.minute, clock_12h=self._memory_clock_12h)
+            meta_bits.append(f"{day} · {clock}")
+            if entry.get("expires_at"):
+                expiry = datetime.fromisoformat(entry["expires_at"].replace("Z", "+00:00"))
+                if expiry.astimezone() <= datetime.now().astimezone():
+                    meta_bits.append(i18n.t("settings.memory.expired"))
+        except (ValueError, OverflowError, OSError):
+            pass
         meta = QLabel(" · ".join(meta_bits))
+        meta.setTextFormat(Qt.TextFormat.PlainText)
         meta.setObjectName("providerSub")
         meta.setWordWrap(True)
         outer.addWidget(meta)
 
         preview = QLabel(self._memory_value_preview(entry))
+        preview.setTextFormat(Qt.TextFormat.PlainText)
         preview.setObjectName("sectionSub")
         preview.setWordWrap(True)
         outer.addWidget(preview)
@@ -8201,42 +8517,43 @@ class _SettingsPanel(QWidget):
     def _on_memory_edit(self, entry: dict, anchor=None) -> None:
         dialog = _MemoryEditDialog(self, entry, anchor=anchor)
         if dialog.exec():
-            self._memory_status.setText(i18n.t("settings.memory_saved"))
+            self._memory_message(i18n.t("settings.memory_saved"))
             self._refresh_memory_entries()
 
-    def _on_memory_delete(self, entry_id, anchor=None) -> None:
-        if not entry_id:
-            self._memory_status.setText(i18n.t("settings.memory_delete_failed"))
-            return
+    def _on_memory_delete(self, entry: dict, anchor=None) -> None:
         dialog = _MemoryConfirmDialog(
-            self,
-            "settings.memory_delete_title",
-            "settings.memory_delete_confirm",
-            "settings.memory_delete",
-            anchor=anchor,
+            self, "settings.memory_delete_title", "settings.memory_delete_confirm",
+            "settings.memory_delete", anchor=anchor,
         )
         if not dialog.exec():
             return
         try:
-            if not MemoryStore().delete_entry(str(entry_id)):
-                raise RuntimeError("memory entry not found")
-            self._memory_status.setText(i18n.t("settings.memory_deleted"))
-            self._refresh_memory_entries()
+            if not default_memory_store().delete_entry(
+                entry["id"], expected_updated_at=entry["updated_at"]
+            ):
+                raise MemoryConflictError()
+            self._memory_message(i18n.t("settings.memory_deleted"))
+        except MemoryConflictError:
+            self._memory_message(i18n.t("settings.memory.conflict"))
         except Exception:
-            self._memory_status.setText(i18n.t("settings.memory_delete_failed"))
+            self._memory_message(i18n.t("settings.memory_delete_failed"))
+        self._refresh_memory_entries()
 
     def _on_memory_clear_all(self) -> None:
+        revision = self._memory_revision
+        if not revision or self._memory_search.text().strip():
+            return
         dialog = _MemoryClearDialog(self, anchor=self._memory_clear_btn)
         if not dialog.exec():
             return
         try:
-            MemoryStore().clear()
-            self._memory_status.setText(i18n.t("settings.memory_cleared"))
-            self._refresh_memory_entries()
+            default_memory_store().clear(expected_updated_at=revision)
+            self._memory_message(i18n.t("settings.memory_cleared"))
+        except MemoryConflictError:
+            self._memory_message(i18n.t("settings.memory.conflict"))
         except Exception:
-            self._memory_status.setText(
-                i18n.t("settings.memory_save_failed", error="")
-            )
+            self._memory_message(i18n.t("settings.memory_save_failed", error=""))
+        self._refresh_memory_entries()
 
     # ── MCP / Connectors (WOR-44 Phase 3) ───────────────────────────────────
     # A preconfigured catalog of popular MCP servers (one-tap Connect) plus any
@@ -11331,11 +11648,16 @@ class _SettingsPanel(QWidget):
         self._donation_desc.setText(i18n.t("settings.donation_desc"))
         self._donation_btn.setText(i18n.t("settings.donation_button"))
 
-        self._memory_title.setText(i18n.t("settings.memory"))
-        self._memory_sub.setText(i18n.t("settings.memory_sub"))
+        self._memory_title.setText(i18n.t("settings.memory_sub"))
         self._memory_desc.setText(i18n.t("settings.memory_desc"))
+        self._memory_add_btn.setText(i18n.t("settings.memory.add"))
+        self._memory_search.setPlaceholderText(i18n.t("settings.memory.search"))
+        self._memory_search.setAccessibleName(self._memory_search.placeholderText())
+        self._memory_more.setText(i18n.t("settings.memory.more"))
         self._memory_refresh_btn.setText(i18n.t("settings.memory_refresh"))
         self._memory_clear_btn.setText(i18n.t("settings.memory_clear_all"))
+        self._memory_message("")
+        self._memory_revision = None
         self._refresh_memory_entries()
 
         # Startup section (autostart services)
@@ -11522,6 +11844,7 @@ class _SettingsPanel(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._schedule_state_refresh_if_stale()
+        self._watch_memory()
         self._watch_cron_settings()
         # Lazy, asynchronous account discovery: constructing OSIA never starts
         # Codex, and opening Settings remains responsive when it is unavailable.
@@ -11543,6 +11866,7 @@ class _SettingsPanel(QWidget):
 
     def hideEvent(self, event):
         super().hideEvent(event)
+        self._watch_memory()
         self._watch_cron_settings()
         self._startup_timer.stop()
         self._mcp_timer.stop()
@@ -13133,10 +13457,7 @@ class MainPopup(QWidget):
                 return
             self._switch_page(page_idx)
             if page_idx == self.PAGE_CONVS:
-                if self._convs._last_snapshot is None:
-                    self._convs.refresh()
-                else:
-                    self._convs.request_snapshot()
+                self._convs.request_snapshot()
             elif page_idx == self.PAGE_OSIA:
                 self._osia.refresh()
 
@@ -13880,6 +14201,9 @@ class MainPopup(QWidget):
                 border: none;
                 border-radius: 11px;
             }
+            QScrollArea#memoryEditorScroll,
+            QScrollArea#memoryEditorScroll > QWidget,
+            QScrollArea#memoryEditorScroll > QWidget > QWidget,
             QScrollArea#releaseNotesScroll,
             QScrollArea#releaseNotesScroll > QWidget,
             QScrollArea#releaseNotesScroll > QWidget > QWidget {

@@ -29,27 +29,32 @@ from osia.config import CONFIG_DIR as _CONFIG_DIR, _write_profile_object, profil
 SCHEMA_VERSION = 1
 MEMORY_FILE = Path(_CONFIG_DIR) / "memory.json"
 _MEMORY_CHANGE_LOCK = threading.Lock()
-_MEMORY_CHANGE_LISTENERS: set[Callable[[dict[str, Any]], None]] = set()
+_MEMORY_CHANGE_LISTENERS: set[tuple[Path | None, Callable[[dict[str, Any]], None]]] = set()
 
 
 def add_memory_change_listener(
     callback: Callable[[dict[str, Any]], None],
+    *,
+    path: Path | None = None,
 ) -> Callable[[], None]:
     """Subscribe to canonical memory snapshots without adding another store."""
+    subscription = (path, callback)
     with _MEMORY_CHANGE_LOCK:
-        _MEMORY_CHANGE_LISTENERS.add(callback)
+        _MEMORY_CHANGE_LISTENERS.add(subscription)
 
     def unsubscribe() -> None:
         with _MEMORY_CHANGE_LOCK:
-            _MEMORY_CHANGE_LISTENERS.discard(callback)
+            _MEMORY_CHANGE_LISTENERS.discard(subscription)
 
     return unsubscribe
 
 
-def _notify_memory_changed(snapshot: dict[str, Any]) -> None:
+def _notify_memory_changed(path: Path, snapshot: dict[str, Any]) -> None:
     with _MEMORY_CHANGE_LOCK:
         callbacks = tuple(_MEMORY_CHANGE_LISTENERS)
-    for callback in callbacks:
+    for selected_path, callback in callbacks:
+        if selected_path is not None and selected_path != path:
+            continue
         try:
             callback(copy.deepcopy(snapshot))
         except Exception:
@@ -448,7 +453,7 @@ class MemoryStore:
         finally:
             # A subscriber may open the store or start another transaction.
             if notification is not None:
-                _notify_memory_changed(notification)
+                _notify_memory_changed(self.path, notification)
 
     def load(self) -> dict[str, Any]:
         """Read a fresh snapshot without treating access errors as corruption."""
