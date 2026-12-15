@@ -109,14 +109,15 @@ def test_existing_stream_and_nonstream_provider_boundaries_are_unchanged():
     path = _ROOT / "osia" / "agent.py"
     source = path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(path))
-    calls = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_reasoning_request"
-    ]
-
-    assert len(calls) == 2
+    # Trace setup also resolves reasoning metadata. Count the actual Chat
+    # dispatch sites, separately from visual reconciliation and planning.
+    boundaries = {fn.name: fn for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)
+                  and fn.name in {"_stream_deltas", "_run_turn"}}
+    assert set(boundaries) == {"_stream_deltas", "_run_turn"}
+    for fn in boundaries.values():
+        calls = [ast.unparse(node.func) for node in ast.walk(fn) if isinstance(node, ast.Call)]
+        assert calls.count("self._reasoning_request") == 1
+        assert calls.count("self.client.chat.completions.create") == 1
     assert source.count(
         "create_kwargs.update(reasoning_request.get(\"kwargs\") or {})"
     ) == 2

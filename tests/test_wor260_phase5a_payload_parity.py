@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import hashlib
+import re
 
 from benchmarks.wor260.phase5a import run_phase5a_benchmark
 from osia.capability_federation import federated_capabilities
-from osia.tool_contracts import static_tool_prompt_block
+from osia.responses_api import native_tools
+from osia.tool_contracts import dynamic_tool_specs, effective_static_tool_specs, static_tool_prompt_block
 
 
 def test_all_request_differences_are_reasoning_fields_only():
@@ -36,15 +37,23 @@ def test_non_configurable_and_unknown_payloads_are_byte_equivalent():
 
 
 def test_provider_prompt_and_tool_inventory_identity_are_unchanged():
-    prompt = static_tool_prompt_block().encode("utf-8")
-
-    assert len(prompt) == 11_609
-    assert len(prompt.decode("utf-8").splitlines()) == 97
-    assert hashlib.sha256(prompt).hexdigest() == (
-        "7bc8974fe969caedfb5a48387c0326d5b1d021be60442f77ac4f51ed4769170a"
-    )
-    assert len(federated_capabilities("openai")) == 95
-    assert len(federated_capabilities("chatgpt_account")) == 98
+    # WOR-300: the reference is the live registry. A frozen prompt hash
+    # would require hiding capabilities added since this benchmark.
+    static = effective_static_tool_specs()
+    specs = (*static, *dynamic_tool_specs())
+    prompt = static_tool_prompt_block()
+    assert re.findall(r"^- (\w+)\(", prompt, re.MULTILINE) == [s.name for s in static]
+    assert [(t["name"], t["parameters"]) for t in native_tools()] == [
+        (s.name, s.input_schema) for s in specs
+    ]
+    for provider in ("openai", "chatgpt_account"):
+        inventory = federated_capabilities(provider)
+        assert {item.identity for item in inventory if item.source in {"osia", "mcp"}} == {
+            spec.name for spec in specs if not spec.providers or provider in spec.providers
+        }
+    assert {item.identity for item in inventory if item.source.startswith("provider_")} == {
+        "webSearch", "commandExecution", "fileChange",
+    }
 
 
 def test_invariant_payload_fields_never_appear_in_diff_paths():

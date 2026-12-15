@@ -1356,6 +1356,44 @@ def store_context_usage(conv_id: str, usage: dict) -> bool:
         return True
 
 
+def store_response_usage(binding: dict, usage: dict, *, context_limit: int) -> bool:
+    """Attach numeric totals to the exact accepted OpenAI turn, under the chat lock."""
+    from osia.response_usage import add_usage, read_usage
+
+    conv_id = binding.get("conversation_id")
+    if (binding.get("provider_id") != "openai" or not isinstance(conv_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", conv_id)
+            or not all(isinstance(binding.get(k), str) and binding[k] for k in _CANONICAL_CHAT_BINDING_FIELDS)):
+        return False
+    row = read_usage(usage)
+    if not row or row["reported_requests"] + row["unreported_requests"] != 1:
+        return False
+    with _store_lock():
+        conv = get_conversation(conv_id)
+        if not conv:
+            return False
+        owner = next((msg for msg in reversed(conv.get("messages") or [])
+                      if isinstance(msg, dict) and msg.get("role") == "user"), None)
+        if (not owner or not owner.get("_assistant_message_id") or not owner.get("_terminality_objective")
+                or not all(owner.get("_" + k) == binding[k] for k in _CANONICAL_CHAT_BINDING_FIELDS)
+                or _has_exact_user_cancelled_terminal(owner)
+                or any(isinstance(msg, dict) and msg.get("_message_id") == owner["_assistant_message_id"]
+                       for msg in conv.get("messages") or [])):
+            return False
+        totals = conv.setdefault("_responses_usage", {})
+        if not isinstance(totals, dict):
+            return False
+        turn = binding["turn_id"]
+        totals[turn] = add_usage(read_usage(totals.get(turn)), row)
+        if row["reported_requests"] and type(context_limit) is int and context_limit > 0:
+            conv["_context_usage"] = {
+                "used": row["input_tokens"], "maximum": context_limit, "estimated": False,
+                "provider": "openai", "model": binding["model_id"],
+            }
+        _write_atomic(_path_for(conv_id), conv)
+        return True
+
+
 def context_compaction_active(conversation: dict) -> bool:
     lease = (conversation or {}).get("_background_execution_lease") or {}
     return bool(

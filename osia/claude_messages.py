@@ -202,22 +202,15 @@ def tool_feedback(message, canonical_calls, results, feedback):
         return openrouter_feedback(message, canonical_calls, results, feedback)
     if getattr(message, "response_output", None):
         from osia.responses_api import tool_feedback as responses_feedback
-        outputs = responses_feedback(message, canonical_calls, results)
-        return outputs + [{"type": "text", "text": feedback}] if outputs else []
+        return responses_feedback(message, canonical_calls, results)
     calls = [b for b in getattr(message, "native_content", []) if b.get("type") == "tool_use"]
     if not calls:
         return []
-    remaining = list(enumerate(canonical_calls))
-    blocks = []
-    for call in calls:
-        expected = {"tool": call["name"], **call.get("input", {})}
-        match = next(((position, index) for position, (index, canonical) in enumerate(remaining)
-                      if canonical == expected), None)
-        content = "No canonical execution receipt is correlated with this native call. See the factual batch feedback below."
-        if match is not None:
-            position, index = match
-            remaining.pop(position)
-            if index < len(results):
-                content = results[index]
-        blocks.append({"type": "tool_result", "tool_use_id": call["id"], "content": content})
-    return blocks + [{"type": "text", "text": feedback}]
+    from osia.native_tool_feedback import correlate_results
+
+    proposals = ({"tool": call["name"], **call.get("input", {})} for call in calls)
+    values, extra = correlate_results(proposals, canonical_calls, results)
+    return [
+        {"type": "tool_result", "tool_use_id": call["id"], "content": value}
+        for call, value in zip(calls, values)
+    ] + extra

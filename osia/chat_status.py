@@ -1,9 +1,4 @@
-"""Read-only Chat status: factual account quota and labelled API estimates.
-
-No billing history is created and no conversation is changed. Token/cost figures
-are estimates of persisted visible turns, not a provider invoice: unpersisted
-system/tool rounds, hidden reasoning, cache discounts and extra fees are unknown.
-"""
+"""Read-only Chat status with measured Responses usage and labelled estimates."""
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -82,6 +77,16 @@ _PRICES = {
     ("mistral", "mistral-small-2603"): _price(.15, .6, _MISTRAL, .015),
     ("mistral", "codestral-2508"): _price(.3, .9, _MISTRAL, .03),
 }
+
+# Default 30-minute writes, USD per million, verified 2026-12-15.
+# https://developers.openai.com/api/docs/pricing
+for _model, _rate in (
+    ("gpt-6.3-astra", 10), ("gpt-6.2-astra", 10), ("gpt-6.2-sol", 2.5),
+    ("gpt-6.1-terra", 1.25), ("gpt-6-luna", .125), ("gpt-6-astra", 12.5),
+    ("gpt-6.1-sol", 2.5), ("gpt-6-sol", 2.5),
+    ("gpt-5.6-sol", 5), ("gpt-5.6-terra", 2.5), ("gpt-5.6-luna", .25),
+):
+    _PRICES["openai", _model]["cache_write_per_million"] = _rate
 
 
 def _text(value: Any, maximum=192) -> str:
@@ -263,9 +268,16 @@ def _accepted_model_route(conversation_id: str, conversation: dict) -> tuple[str
     return (provider, model) if provider and model else None
 
 
-def _estimated_usage(messages: list, selected: tuple[str, str], model_label: str,
+def _estimated_usage(conversation: dict, selected: tuple[str, str], model_label: str,
                      pricing_metadata: Mapping | None, today: date) -> dict:
     from osia.conversation_context import estimate_message_tokens
+    from osia.response_usage import add_usage, read_usage
+    messages = conversation.get("messages", [])
+    saved = conversation.get("_responses_usage")
+    saved = saved if isinstance(saved, dict) else {}
+    measured = set()
+    observed = None
+    visible_estimates = False
     rows: OrderedDict[tuple[str, str], dict] = OrderedDict()
     inputs = 3
     previous_user_route = None
@@ -295,12 +307,29 @@ def _estimated_usage(messages: list, selected: tuple[str, str], model_label: str
         turn = _text(message.get("_turn_id"), 192)
         if role == "user":
             previous_user_route, previous_user_turn = _route(message), turn
+            if (previous_user_route and previous_user_route[0] == "openai" and turn
+                    and message.get("_conversation_id") == conversation.get("id")
+                    and (previous_user_route, turn) not in measured):
+                counts = read_usage(saved.get(turn))
+                if counts:
+                    measured.add((previous_user_route, turn))
+                    observed = add_usage(observed, counts)
+                    row = row_for(previous_user_route)
+                    if counts["reported_requests"]:
+                        row["input_tokens"] += counts["input_tokens"]
+                        row["output_tokens"] += counts["output_tokens"]
+                        row["total_tokens"] = row["input_tokens"] + row["output_tokens"]
+                    if counts["cost_usd"] is None or row["cost_usd"] is None:
+                        row["cost_usd"] = None
+                    else:
+                        row["cost_usd"] += counts["cost_usd"]
         elif role == "assistant":
             route = _route(message)
             if route is None and previous_user_route and turn and turn == previous_user_turn:
                 route = previous_user_route
             route = route or ("unknown", "unknown")
-            if route[0] != "chatgpt_account":
+            if route[0] != "chatgpt_account" and (route, turn) not in measured:
+                visible_estimates = True
                 row = row_for(route)
                 group = (route, turn or f"message-{index}")
                 first = group not in groups
@@ -326,12 +355,29 @@ def _estimated_usage(messages: list, selected: tuple[str, str], model_label: str
     cost = sum(r["cost_usd"] for r in models) if known else None
     if cost is not None and not math.isfinite(cost):
         known, cost = False, None
-    return {"estimated": True, "input_tokens": sum(r["input_tokens"] for r in models),
+    basis = "visible_conversation"
+    if observed:
+        basis = "mixed" if visible_estimates else "provider_usage"
+    result = {"estimated": basis != "provider_usage", "input_tokens": sum(r["input_tokens"] for r in models),
             "output_tokens": sum(r["output_tokens"] for r in models),
             "total_tokens": sum(r["total_tokens"] for r in models),
             "cost_usd": round(cost, 10) if cost is not None else None,
-            "currency": "USD", "pricing_known": known, "basis": "visible_conversation", "models": models,
+            "currency": "USD", "pricing_known": known, "basis": basis, "models": models,
             "limitations": ["unpersisted_system_tool_and_reasoning_tokens_not_counted", "cache_discounts_and_extra_fees_not_included"]}
+    if observed:
+        if observed.get("cached_tokens") is not None and observed.get("cache_write_tokens") is not None:
+            observed["uncached_tokens"] = (
+                observed["input_tokens"] - observed["cached_tokens"] - observed["cache_write_tokens"]
+            )
+        result["observed"] = observed
+        result["limitations"] = ["reported_responses_only", "estimated_list_price_excludes_extra_fees"]
+        if visible_estimates:
+            result["limitations"].append("other_turns_estimated_from_visible_text")
+        if observed["unreported_requests"]:
+            result["limitations"].append("missing_provider_usage")
+        if not observed["reported_requests"] and not visible_estimates:
+            result["input_tokens"] = result["output_tokens"] = result["total_tokens"] = None
+    return result
 
 
 def build_chat_status(conversation_id: str, provider_id: str, model_id: str, model_label: str = "", *,
@@ -356,7 +402,7 @@ def build_chat_status(conversation_id: str, provider_id: str, model_id: str, mod
             "connection": connection,
             "context": _context(conversation_id, provider_id, model_id, conv, context_usage),
             "quota": _quota(quota_payload) if connection == "account" else None,
-            "usage": None if connection == "account" else _estimated_usage(conv.get("messages", []), (provider_id, model_id), model_label, pricing_metadata, (now or datetime.now(timezone.utc)).date())}
+            "usage": None if connection == "account" else _estimated_usage(conv, (provider_id, model_id), model_label, pricing_metadata, (now or datetime.now(timezone.utc)).date())}
 
 
 __all__ = ["build_chat_status", "model_pricing"]

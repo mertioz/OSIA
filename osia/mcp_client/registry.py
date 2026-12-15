@@ -600,6 +600,15 @@ def _one_line(text: str, limit: int = 220) -> str:
     return s
 
 
+def native_tool_descriptions() -> dict[str, str]:
+    """Same bounded descriptions as the text catalogue, for native schemas."""
+    with _lock:
+        return {
+            name: _one_line(meta.get("description") or "")
+            for name, meta in _tool_meta.items()
+        }
+
+
 def _placeholder(prop_schema) -> str:
     """A short illustrative JSON placeholder for one argument, by JSON-Schema
     type."""

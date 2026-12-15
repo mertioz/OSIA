@@ -581,6 +581,16 @@ def _estimate_content_tokens(content) -> int:
             total += _estimate_content_tokens(str(part.get("text") or ""))
         elif part.get("type") in {"image_url", "image_ref"}:
             total += IMAGE_TOKEN_ESTIMATE
+        elif part.get("type") in {
+            "function_call", "function_call_output", "message", "tool_use", "tool_result",
+            "openrouter_tool_request", "openrouter_tool_result", "clock_call", "clock_call_output",
+            "reasoning_deadline", "current_time_reminder",
+        }:
+            # Native outputs used to cost zero in the estimate unless a
+            # second text copy existed. Never tokenize ciphertext as prose.
+            total += _estimate_content_tokens(json.dumps(
+                part, ensure_ascii=False, separators=(",", ":"),
+            ))
     return max(1, total)
 
 
@@ -602,9 +612,14 @@ def estimate_messages_tokens(messages: list[dict]) -> int:
 
 
 def _is_tool_result(message: dict) -> bool:
-    return message.get("role") == "tool" or _content_text(
-        message.get("content", "")
-    ).lstrip().startswith("<tool_result>")
+    content = message.get("content", "")
+    if message.get("role") == "user" and isinstance(content, list) and any(
+        isinstance(part, dict) and part.get("type") in {
+            "function_call_output", "tool_result", "openrouter_tool_result",
+        } for part in content
+    ):
+        return True
+    return message.get("role") == "tool" or _content_text(content).lstrip().startswith("<tool_result>")
 
 
 def _is_security_confirmation(message: dict) -> bool:
@@ -780,6 +795,7 @@ def _receipt(
     strategy: str,
     duplicates_removed: int,
     metadata_messages,
+    tool_schema_tokens: int = 0,
 ) -> dict:
     included_source_indexes = [
         source_index
@@ -804,13 +820,14 @@ def _receipt(
         "provider_id": str(provider or "").strip().lower(),
         "model_id": str(model or "").strip(),
         "context_limit": context_limit,
-        "input_budget": input_budget,
+        "input_budget": input_budget + tool_schema_tokens,
+        "estimated_tool_schema_tokens": tool_schema_tokens,
         "message_counts_by_role": {
             "before": _message_counts(before),
             "after": _message_counts(after),
         },
-        "estimated_tokens_before": estimate_messages_tokens(before),
-        "estimated_tokens_after": estimate_messages_tokens(after),
+        "estimated_tokens_before": estimate_messages_tokens(before) + tool_schema_tokens,
+        "estimated_tokens_after": estimate_messages_tokens(after) + tool_schema_tokens,
         "included_message_ranges": _ranges(included_source_indexes),
         "included_message_ids": [
             _opaque_message_id(value) for value in included_message_ids
@@ -843,6 +860,7 @@ def build_context(
     metadata_messages: list | None = None,
     explicit_conversation_id: str | None = None,
     force_compaction: bool = False,
+    tool_schema_tokens: int = 0,
 ) -> ContextBuildResult:
     """Return the exact bounded logical context and a sanitized receipt."""
 
@@ -902,6 +920,10 @@ def build_context(
     if resolved_limit < (4_096 if local else 8_192):
         raise ContextBuildError("invalid_context_limit")
     budget = _input_budget(resolved_limit)
+    if provider == "openai" and model == "gpt-6.3-astra":
+        # Published input capacity, independent of the model's output limit.
+        budget = min(budget, 922_000)
+    budget -= tool_schema_tokens
     if local and resolved_limit < 32_768:
         # Preserve normal history compaction when it fits. On small windows,
         # leave room for the tool inventory AND at least a quarter window of
@@ -912,7 +934,11 @@ def build_context(
                      max(budget, resolved_limit // 2, instructions + resolved_limit // 4))
     before_tokens = estimate_messages_tokens(before)
     native_compaction = str(provider or "").strip().lower() == "chatgpt_account"
-    full_history = before_tokens <= budget and (not force_compaction or len(entries) <= RECENT_MESSAGE_COUNT + 1)
+    from osia.native_tool_feedback import project_repeated_outputs
+    projected, references = (project_repeated_outputs(before)
+                             if provider in {"openai", "xai"} else (before, 0))
+    projected_tokens = estimate_messages_tokens(projected) if references else before_tokens
+    full_history = projected_tokens <= budget and (not force_compaction or len(entries) <= RECENT_MESSAGE_COUNT + 1)
     if native_compaction or full_history:
         included = set(range(len(entries)))
         receipt = _receipt(
@@ -923,15 +949,17 @@ def build_context(
             context_limit=resolved_limit,
             input_budget=budget,
             before=before,
-            after=before,
+            after=projected,
             entries=entries,
             included_entry_indexes=included,
             compacted_source_ids=[],
             summarized_source_ids=[],
             strategy="full_history" if full_history else "provider_native",
             duplicates_removed=duplicates_removed,
+            tool_schema_tokens=tool_schema_tokens,
             metadata_messages=metadata_messages if metadata_messages is not None else messages,
         )
+        receipt["referenced_tool_outputs"] = references
         receipt["folder_context_conversation_count"] = len(
             folder_context.conversation_ids
         )
@@ -949,7 +977,7 @@ def build_context(
         ]
         receipt["explicit_context_excerpt_count"] = explicit_context.excerpt_count
         return ContextBuildResult(
-            before,
+            projected,
             receipt,
             folder_context.conversation_ids,
         )
@@ -962,15 +990,21 @@ def build_context(
     conversational = [
         index for index in range(len(entries)) if index not in instruction_indexes
     ]
-    recent_indexes = set(conversational[-RECENT_MESSAGE_COUNT:])
     latest_user = next(
         (
             index for index in reversed(conversational)
             if entries[index].message.get("role") == "user"
             and not _is_tool_result(entries[index].message)
+            and any(not logical_messages[source].get("_internal")
+                    for source in entries[index].source_indexes)
         ),
         None,
     )
+    # Anchor recent *history* at the current user turn. Appending a tool
+    # result must not slide the previous turns out of a manually compacted
+    # prefix one message at a time.
+    history = [i for i in conversational if latest_user is None or i <= latest_user]
+    recent_indexes = set(history[-RECENT_MESSAGE_COUNT:])
     active_tool_indexes = {
         index
         for index in conversational
@@ -987,6 +1021,11 @@ def build_context(
         essential.update(index for index in conversational if index >= latest_user)
 
     required = essential | recent_indexes
+    # Never begin the retained suffix in the middle of a native exchange.
+    for index in tuple(required):
+        if (index > 0 and _is_tool_result(entries[index].message)
+                and entries[index - 1].message.get("role") == "assistant"):
+            required.add(index - 1)
     if estimate_messages_tokens([entries[index].message for index in required]) > budget:
         # Recent history normally stays intact. On a short context, use the
         # existing excerpt pass for past turns and preserve the active turn.
@@ -1023,9 +1062,10 @@ def build_context(
             "provider_id": str(provider or "").strip().lower(),
             "model_id": str(model or "").strip(),
             "context_limit": resolved_limit,
-            "input_budget": budget,
-            "estimated_tokens_before": before_tokens,
-            "estimated_tokens_after": estimate_messages_tokens(required_messages),
+            "input_budget": budget + tool_schema_tokens,
+            "estimated_tool_schema_tokens": tool_schema_tokens,
+            "estimated_tokens_before": before_tokens + tool_schema_tokens,
+            "estimated_tokens_after": estimate_messages_tokens(required_messages) + tool_schema_tokens,
             "compaction_strategy": "failed_required_context_too_large",
             "canonical_context_hash": _structure_hash(required_messages),
         }
@@ -1124,7 +1164,7 @@ def build_context(
     if estimate_messages_tokens(after) > budget:
         raise ContextBuildError("context_budget_invariant_failed")
     strategy = "deterministic_critical_excerpts_recent_verbatim_v1"
-    if force_compaction and before_tokens <= budget and estimate_messages_tokens(after) >= before_tokens:
+    if force_compaction and projected_tokens <= budget and estimate_messages_tokens(after) >= projected_tokens:
         # A short transcript can cost less than its annotated summary.
         after = before
         required = set(range(len(entries)))
@@ -1132,6 +1172,10 @@ def build_context(
         summary_items = []
         strategy = "full_history"
 
+    # Compaction can remove the first occurrence of an output. Compute
+    # references again from retained full values so an anchor cannot dangle.
+    if references:
+        after, references = project_repeated_outputs(after)
     summarized_ids = [
         message_id
         for entry, _excerpt in summary_items
@@ -1157,8 +1201,10 @@ def build_context(
         summarized_source_ids=summarized_ids,
         strategy=strategy,
         duplicates_removed=duplicates_removed,
+        tool_schema_tokens=tool_schema_tokens,
         metadata_messages=metadata_messages if metadata_messages is not None else messages,
     )
+    receipt["referenced_tool_outputs"] = references
     receipt["folder_context_conversation_count"] = len(
         folder_context.conversation_ids
     )

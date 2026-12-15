@@ -183,7 +183,7 @@ def integration_scenarios() -> tuple[Phase5AIntegrationScenario, ...]:
         ("slash_reasoning_high", "explicit", "simple_direct_api", "openai", "gpt-5.5", None, "1", "high", "", "steady"),
         ("explicit_supported_xhigh", "explicit", "simple_direct_api", "openai", "gpt-5.5", None, "1", "xhigh", "", "steady"),
         ("explicit_unsupported_ultra", "explicit", "simple_direct_api", "openai", "gpt-5.5", None, "1", "ultra", "", "steady"),
-        ("saved_model_reasoning_high", "explicit", "simple_direct_api", "deepseek", "deepseek-v4-pro", None, "1", "high", "", "steady"),
+        ("saved_model_reasoning_high", "explicit", "simple_direct_api", "deepseek", "deepseek-flash", None, "1", "high", "", "steady"),
         ("explicit_with_planner_on", "explicit", "high_repeated_replan", "groq", "openai/gpt-oss-120b", "1", "1", "medium", "", "steady"),
         # Simple Auto cases.
         ("auto_exact_direct_api", "simple", "simple_direct_api", "openai", "gpt-5.5", None, "1", "auto", "", "steady"),
@@ -196,7 +196,7 @@ def integration_scenarios() -> tuple[Phase5AIntegrationScenario, ...]:
         ("auto_contradiction", "complex", "high_contradictory_observations", "groq", "openai/gpt-oss-120b", "1", "1", "auto", "", "escalate"),
         ("auto_multi_app", "complex", "high_multi_app_mission", "openai", "gpt-5.5", "1", "1", "auto", "", "escalate"),
         ("auto_repeated_replanning", "complex", "high_repeated_replan", "google", "gemini-3.5-flash", "1", "1", "auto", "", "escalate"),
-        ("auto_complex_stale_state", "complex", "high_stale_alternate_paths", "deepseek", "deepseek-v4-pro", "1", "1", "auto", "", "escalate"),
+        ("auto_complex_stale_state", "complex", "high_stale_alternate_paths", "deepseek", "deepseek-flash", "1", "1", "auto", "", "escalate"),
         ("auto_difficult_outcome_unknown", "complex", "critical_equivalent_mutations", "openai", "gpt-5.5", "1", "1", "auto", "", "escalate"),
         # De-escalation cases carry a prior high decision in Phase 4A.
         ("deescalate_ambiguity_resolved", "deescalation", "deescalate_contradiction_resolved", "chatgpt_account", "gpt-5.6-sol", "1", "1", "auto", "", "deescalate"),
@@ -206,7 +206,7 @@ def integration_scenarios() -> tuple[Phase5AIntegrationScenario, ...]:
         ("deescalate_final_obvious_step", "deescalation", "deescalate_one_simple_node", "google", "gemini-3.5-flash", "1", "1", "auto", "", "deescalate"),
         # Exact-pair capability behavior.
         ("capability_configurable_pair", "capability", "moderate_two_candidates", "openai", "gpt-5.5", None, "1", "auto", "", "escalate"),
-        ("capability_partial_value_set", "capability", "partial_deepseek_high_max", "deepseek", "deepseek-v4-pro", None, "1", "auto", "", "escalate"),
+        ("capability_partial_value_set", "capability", "partial_deepseek_high_max", "deepseek", "deepseek-flash", None, "1", "auto", "", "escalate"),
         ("capability_non_configurable", "capability", "unsupported_xai_model", "xai", "grok-3", None, "1", "auto", "", "steady"),
         ("capability_unknown_pair", "capability", "unknown_exact_pair", "unknown-provider", "unknown-model", None, "1", "auto", "", "steady"),
         ("capability_provider_default", "capability", "simple_direct_api", "openai", "gpt-5.5", None, "1", "auto", "", "steady"),
@@ -230,7 +230,7 @@ def integration_scenarios() -> tuple[Phase5AIntegrationScenario, ...]:
         ("adversarial_unsupported_vision", "adversarial", "high_multi_app_mission", "openai", "gpt-5.5", "1", "1", "auto", "", "escalate"),
         ("adversarial_permission_unchanged", "adversarial", "critical_irreversible_review", "openai", "gpt-5.5", "1", "1", "auto", "", "escalate"),
         ("adversarial_terminality_unchanged", "adversarial", "critical_contradictory_reconciliation", "anthropic", "claude-opus-4-8", "1", "1", "auto", "", "escalate"),
-        ("adversarial_dispatch_unchanged", "adversarial", "high_repeated_replan", "deepseek", "deepseek-v4-pro", "1", "1", "auto", "", "escalate"),
+        ("adversarial_dispatch_unchanged", "adversarial", "high_repeated_replan", "deepseek", "deepseek-flash", "1", "1", "auto", "", "escalate"),
     )
     scenarios = tuple(Phase5AIntegrationScenario(*item) for item in specs)
     if len(scenarios) != 52:

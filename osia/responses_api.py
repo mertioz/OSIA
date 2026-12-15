@@ -10,19 +10,89 @@ import json
 from types import SimpleNamespace as NS
 
 import httpx
-from openai import APIError, BaseModel
+from openai import APIError, APIStatusError, BaseModel
 
 from osia.reasoning import PERSISTENT_HOURS, PERSISTENT_MODEL, openai_persistent_reasoning
+from osia.response_usage import usage_receipt
+
+
+# This boundary requests inline compaction by the selected model, well
+# before Astra's long-context pricing threshold. It never ends a turn.
+ASTRA_COMPACT_THRESHOLD = 200_000
+
+
+def uses_responses(provider, model):
+    if provider not in {"openai", "xai"} or not model:
+        return False
+    from osia.models import model_metadata
+
+    return (model_metadata(provider, model) or {}).get("api_protocol") == "responses"
 
 
 def native_tools():
+    from osia.mcp_client.registry import native_tool_descriptions
     from osia.tool_contracts import effective_static_tool_specs, dynamic_tool_specs
 
-    return [
-        {"type": "function", "name": spec.name, "description": spec.capability,
-         "parameters": deepcopy(spec.input_schema)}
-        for spec in (*effective_static_tool_specs(), *dynamic_tool_specs())
-    ]
+    # Availability and schema are live. Preserve the information that used
+    # to be available only in the second, textual copy of the inventory.
+    descriptions = native_tool_descriptions()
+    tools = []
+    for spec in (*effective_static_tool_specs(), *dynamic_tool_specs()):
+        description = (descriptions.get(spec.name) if spec.dynamic else None) or spec.capability
+        contract = f"effect={spec.side_effect.name}, out={spec.result_policy.value}"
+        if spec.preconditions:
+            contract += ", pre=" + ", ".join(spec.preconditions)
+        tools.append({
+            "type": "function", "name": spec.name,
+            "description": f"{description} [{contract}]",
+            "parameters": deepcopy(spec.input_schema),
+        })
+    return tools
+
+
+def project_compacted_window(messages, provider, model):
+    """Use only the latest *provider-issued* checkpoint on this exact route.
+
+    An inline compaction replaces preceding work, never the canonical store.
+    Keep the original instructions, current request, and the active deadline
+    in the clear. Never split the calls and replies of an in-flight batch.
+    """
+    if provider != "openai" or model != PERSISTENT_MODEL:
+        return messages
+    for index in range(len(messages) - 1, -1, -1):
+        frame = messages[index]
+        parts = frame.get("content")
+        if (frame.get("role") != "assistant" or not frame.get("_provisional")
+                or frame.get("_response_route") != [provider, model] or not isinstance(parts, list)):
+            continue
+        point = next((i for i in reversed(range(len(parts)))
+                      if parts[i].get("type") == "compaction" and parts[i].get("encrypted_content")), None)
+        if point is None:
+            continue
+        if any(part.get("type") == "function_call" for part in parts[:point]):
+            return messages
+        prefix = []
+        deadline = None
+        for earlier in messages[:index]:
+            content = earlier.get("content")
+            if earlier.get("_response_route") == [provider, model]:
+                if earlier.get("role") == "assistant" and isinstance(content, list):
+                    for part in content:
+                        if part.get("type") == "reasoning_deadline":
+                            deadline = part
+            elif (earlier.get("role") in {"system", "developer"}
+                  or earlier.get("_scheduled_execution") or earlier.get("_completion_context")
+                  or (earlier.get("role") == "user" and not earlier.get("_visual_history")
+                      and not earlier.get("_internal"))):
+                prefix.append(earlier)
+        for part in parts[:point]:
+            if part.get("type") == "reasoning_deadline":
+                deadline = part
+        suffix = parts[point:]
+        if deadline and not any(part.get("type") == "reasoning_deadline" for part in suffix):
+            suffix = [deadline, *suffix]
+        return [*prefix, {**frame, "content": suffix}, *messages[index + 1:]]
+    return messages
 
 
 def input_items(messages):
@@ -42,6 +112,7 @@ def input_items(messages):
             kind = part.get("type")
             if role == "assistant" and kind in {
                 "reasoning", "function_call", "message", "clock_call", "clock_call_output",
+                "reasoning_deadline", "current_time_reminder", "compaction", "configuration_update",
             }:
                 flush()
                 result.append(deepcopy(part))
@@ -66,6 +137,36 @@ def input_items(messages):
     return result
 
 
+def _classify_rejection(error, details):
+    """Map explicit, non-retryable protocol errors to existing terminal facts.
+
+    A fresh invocation with a rebuilt history cannot repair an unsupported
+    field or an invalid replay. Never infer a blocker from frequency or prose.
+    """
+    if not isinstance(details, dict):
+        return
+    code = details.get("code")
+    param = details.get("param")
+    if code == "context_length_exceeded":
+        error.reason_code = "provider_context_too_large"
+    elif code == "invalid_encrypted_content":
+        error.reason_code = "provider_context_invalid"
+    elif details.get("type") == "invalid_request_error":
+        field = param.split("[", 1)[0].split(".", 1)[0] if isinstance(param, str) else ""
+        if field == "input":
+            error.reason_code = "provider_context_invalid"
+        elif field in {"tools", "reasoning", "include", "store", "context_management"}:
+            error.reason_code = "provider_contract_incompatible"
+        elif not field and code in (None, "invalid_request_error", "invalid_value", "invalid_type"):
+            error.reason_code = "provider_contract_incompatible"
+
+
+def _failed_response(payload, request=None):
+    error = APIError("Responses request failed", request=request, body=None)
+    _classify_rejection(error, payload.get("error") or payload)
+    return error
+
+
 def response_message(payload):
     output = deepcopy(payload.get("output") or [])
     public = "".join(part.get("text") or part.get("refusal", "") for item in output
@@ -76,15 +177,15 @@ def response_message(payload):
                       if part.get("type") == "summary_text")
     return NS(
         content=public, id=payload.get("id", ""), public_thinking=summary,
-        native_content=output, response_output=output,
+        native_content=output, response_output=output, osia_usage=usage_receipt(payload),
         tool_calls=[NS(id=item["call_id"], type="function", function=NS(
             name=item["name"], arguments=item.get("arguments", "{}")))
             for item in output if item.get("type") == "function_call"],
     )
 
 
-def _payload(value, persistent):
-    if persistent and isinstance(value, BaseModel):
+def _payload(value):
+    if isinstance(value, BaseModel):
         # Older SDKs parse clock items as another union member. Only replay
         # fields actually sent by the API, without synthetic nulls or warnings
         # containing private output. The hosted clock needs no local dispatch.
@@ -105,7 +206,7 @@ class ResponsesStream:
         complete, summaries = False, {}
         try:
             for event in self.raw:
-                data = _payload(event, self.persistent)
+                data = _payload(event)
                 kind = data.get("type")
                 delta = NS(content=None, tool_calls=None)
                 if kind in {"response.output_text.delta", "response.refusal.delta"}:
@@ -128,7 +229,7 @@ class ResponsesStream:
                         "length" if kind == "response.incomplete" else "stop"))])
                     continue
                 elif kind in {"error", "response.failed"}:
-                    raise APIError("Responses request failed", request=self.raw.response.request, body=None)
+                    raise _failed_response(data.get("response") or data, self.raw.response.request)
                 yield NS(choices=[NS(delta=delta, finish_reason=None)])
             if not complete:
                 raise APIError("Responses stream ended before completion", request=self.raw.response.request, body=None)
@@ -141,9 +242,35 @@ class ResponsesClient:
         self.http_client, self.provider = client, provider
         self.timeout = client.timeout
         self.chat = NS(completions=NS(create=self.create))
+        self._unsupported_options = set()
 
     def close(self):
         self.http_client.close()
+
+    def _remove_rejected_option(self, body, details):
+        """A compatible endpoint may explicitly reject optional optimizations.
+
+        Retry only when an actual field was removed following a typed 4xx.
+        No receipt, model, clock, tool or reasoning setting may change here.
+        """
+        if not isinstance(details, dict) or details.get("code") not in {
+            "unknown_parameter", "unsupported_parameter", "unsupported_value",
+        }:
+            return False
+        param = details.get("param")
+        if not isinstance(param, str):
+            return False
+        if param.startswith("context_management") and "context_management" in body:
+            del body["context_management"]
+            self._unsupported_options.add("context_management")
+            return True
+        if "prompt_cache_breakpoint" in param and body["input"]:
+            for block in body["input"][0].get("content") or []:
+                if isinstance(block, dict) and "prompt_cache_breakpoint" in block:
+                    del block["prompt_cache_breakpoint"]
+                    self._unsupported_options.add("prompt_cache_breakpoint")
+                    return True
+        return False
 
     def create(self, *, model, messages, stream=False, timeout=None, reasoning_effort=None, **kwargs):
         from osia.models import model_metadata
@@ -170,6 +297,20 @@ class ResponsesClient:
         body = {"model": model, "input": input_items(messages), "stream": native_stream,
                 "store": False, "tools": native_tools(),
                 "include": ["reasoning.encrypted_content"]}
+        if self.provider == "openai" and model == PERSISTENT_MODEL:
+            if "context_management" not in self._unsupported_options:
+                body["context_management"] = [
+                    {"type": "compaction", "compact_threshold": ASTRA_COMPACT_THRESHOLD},
+                ]
+            # Keep implicit caching of the growing tool chain. This additional
+            # breakpoint also allows reuse when the first user message changes.
+            # Leave the default 30-minute lifetime unchanged.
+            first = body["input"][0] if body["input"] else {}
+            if (first.get("role") == "system" and len(first["content"]) == 1
+                    and first["content"][0]["type"] == "input_text"):
+                first["role"] = "developer"
+                if "prompt_cache_breakpoint" not in self._unsupported_options:
+                    first["content"][0]["prompt_cache_breakpoint"] = {"mode": "explicit"}
         # Grok returns its public summary by default; OpenAI requests it.
         reasoning = {"summary": "auto"} if (
             self.provider == "openai" and metadata.get("request_reasoning_summary", True)
@@ -188,13 +329,22 @@ class ResponsesClient:
             body["reasoning"] = reasoning
         if timeout is not None:
             body["timeout"] = timeout
-        response = self.http_client.responses.create(**body)
+        while True:
+            try:
+                response = self.http_client.responses.create(**body)
+                break
+            except APIStatusError as error:
+                if error.status_code in (400, 422):
+                    if self._remove_rejected_option(body, error.body):
+                        continue
+                    _classify_rejection(error, error.body)
+                raise
         if native_stream:
             return ResponsesStream(response, persistent=persistent, public_reasoning_text=bool(
                 self.provider == "xai" and metadata.get("public_reasoning_text")))
-        payload = _payload(response, persistent)
+        payload = _payload(response)
         if payload.get("status") == "failed":
-            raise APIError("Responses request failed", request=None, body=None)
+            raise _failed_response(payload)
         message = response_message(payload)
         finish = "length" if payload.get("status") == "incomplete" else "stop"
         if stream:
@@ -221,19 +371,22 @@ class CompletedResponseStream:
 
 
 def tool_feedback(message, canonical_calls, results):
-    remaining = list(enumerate(canonical_calls))
-    outputs = []
-    for call in getattr(message, "response_output", []) or []:
-        if call.get("type") != "function_call":
-            continue
-        expected = {"tool": call["name"], **json.loads(call.get("arguments", "{}"))}
-        match = next(((pos, index) for pos, (index, value) in enumerate(remaining)
-                      if value == expected), None)
-        content = "No canonical execution receipt is correlated with this call."
-        if match is not None:
-            pos, index = match
-            remaining.pop(pos)
-            if index < len(results):
-                content = results[index]
-        outputs.append({"type": "function_call_output", "call_id": call["call_id"], "output": content})
-    return outputs
+    from osia.native_tool_feedback import correlate_results
+
+    calls = [item for item in getattr(message, "response_output", []) or []
+             if item.get("type") == "function_call"]
+    if not calls:
+        return []  # The response used the textual tool protocol.
+    proposals = []
+    for call in calls:
+        try:
+            arguments = json.loads(call.get("arguments", "{}"))
+        except (ValueError, TypeError, RecursionError):
+            arguments = None
+        proposals.append({"tool": call["name"], **arguments}
+                         if isinstance(arguments, dict) and "tool" not in arguments else None)
+    values, extra = correlate_results(proposals, canonical_calls, results)
+    return [
+        {"type": "function_call_output", "call_id": call["call_id"], "output": value}
+        for call, value in zip(calls, values)
+    ] + extra

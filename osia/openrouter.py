@@ -120,18 +120,14 @@ def _assistant_message(message, *, details=None, reasoning=None):
 
 
 def tool_feedback(message, canonical_calls, results, feedback):
-    remaining = list(enumerate(canonical_calls))
-    parts = []
-    for wire, expected in message.openrouter_calls:
-        result = "No execution receipt is available for this call. See the batch feedback."
-        for position, (index, call) in enumerate(remaining):
-            if call == expected:
-                remaining.pop(position)
-                if index < len(results):
-                    result = results[index]
-                break
-        parts.append({"type": _TOOL_RESULT, "tool_call_id": wire["id"], "content": result})
-    return [*parts, {"type": "text", "text": feedback}]
+    from osia.native_tool_feedback import correlate_results
+
+    proposals = (expected for _, expected in message.openrouter_calls)
+    values, extra = correlate_results(proposals, canonical_calls, results)
+    return [
+        {"type": _TOOL_RESULT, "tool_call_id": wire["id"], "content": value}
+        for (wire, _), value in zip(message.openrouter_calls, values)
+    ] + extra
 
 
 def _parts(message: dict) -> list[dict]:

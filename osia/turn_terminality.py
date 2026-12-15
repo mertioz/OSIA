@@ -535,16 +535,26 @@ class TurnTerminalityController:
             self._state["completion_text"] = ""
             self._persist()
 
-    def completion_instruction(self, *, inline_objective: str | None = None) -> str:
+    def completion_instruction(
+        self, *, inline_objective: str | None = None, keep_policy: bool = False,
+    ) -> str:
         from osia.outcome_contract import completion_instruction, OutcomeContract
         state = self.snapshot()
         if not state.get("outcome_contract"):
             return ""
         contract = OutcomeContract.from_dict(state["outcome_contract"])
-        if inline_objective == contract.objective and not contract.requirements:
-            # Short local prompts already contain the completion policy and the
-            # original request. Keep notes and distinct resume objectives intact.
-            return ""
+        if inline_objective == contract.objective:
+            # The verbatim user frame already contains the full objective.
+            # Short local prompts already contain the policy as well.
+            if not keep_policy and not contract.requirements:
+                return ""
+            policy = completion_instruction()
+            if contract.requirements:
+                policy += " Result notes: " + json.dumps(
+                    [item.to_dict() for item in contract.requirements],
+                    ensure_ascii=False, separators=(",", ":"),
+                )
+            return policy
         return completion_instruction(contract)
 
     def completion_continuation_active(self) -> bool:
@@ -2929,24 +2939,83 @@ class TurnTerminalityController:
             "nodes": nodes,
         }
 
-    def continuation_context(self, decision: TerminalityDecision) -> str:
+    def _continuation_receipt(self, item: dict) -> dict:
+        """Do not serialize the same process output as both combined and split streams."""
+        projected = {**item, "receipt_id": self._receipt_id(item)}
+        facts = list(item.get("facts") or [])
+        for index, fact in enumerate(facts):
+            if not isinstance(fact, dict) or fact.get("kind") != "process":
+                continue
+            properties = fact.get("properties")
+            if not isinstance(properties, dict):
+                continue
+            streams = [properties.get(key) for key in ("stdout", "stderr")]
+            if (all(isinstance(stream, str) for stream in streams)
+                    and properties.get("output") == "\n".join(s for s in streams if s)):
+                facts[index] = {**fact, "properties": {
+                    key: value for key, value in properties.items() if key != "output"
+                }}
+        if facts:
+            projected["facts"] = facts
+        return projected
+
+    def continuation_context(self, decision: TerminalityDecision, *, live_history: bool = False) -> str:
         state = self.snapshot()
         if state.get("outcome_contract"):
-            return "[Internal continuation of the same original objective. " + json.dumps({
-                "objective": state["objective"],
-                "outcomes": state["outcome_contract"],
+            # The full journal stays in the controller. An invocation failure
+            # contains no tool output; replaying hundreds of its timestamps,
+            # fingerprints and empty fact sets is not execution evidence.
+            receipts = []
+            failures = 0
+            evidence = state.get("typed_evidence") or []
+            detailed = {item.get("attempt_id") for item in evidence if item.get("facts")}
+            metadata_only = set()
+            for item in evidence:
+                if (item.get("reason_code") == "provider_invocation_failed_before_effect"
+                        and item.get("outcome") == "failed_before_effect"
+                        and not item.get("facts") and not item.get("attempt_id")
+                        and not item.get("postcondition") and not item.get("effectful")):
+                    failures += 1
+                    continue
+                attempt = item.get("attempt_id")
+                if (attempt and not item.get("facts") and not item.get("postcondition")
+                        and not item.get("superseded") and not item.get("stale")
+                        and attempt not in (state.get("unknown_effects") or {})
+                        and attempt not in (state.get("active_attempts") or {})):
+                    if item.get("outcome") == "success_verified" and item.get("reason_code") in {"", "tool_receipt"}:
+                        if attempt not in detailed:
+                            metadata_only.add(attempt)
+                        continue
+                    if item.get("outcome") == "command_completed" and attempt in detailed:
+                        continue
+                if live_history and not (item.get("stale") or item.get("superseded")):
+                    # The exact outputs and their receipt references are already
+                    # present. Keep newly invalidated evidence and uncertainties.
+                    if item.get("outcome") in {"success_verified", "command_completed"}:
+                        continue
+                receipts.append(self._continuation_receipt(item))
+            payload = {
+                "outcomes": {k: v for k, v in state["outcome_contract"].items() if k != "objective"},
                 "completion_errors": state.get("completion_errors") or [],
                 "factual_feedback": state.get("completion_feedback") or "",
-                "receipts": [
-                    {**item, "receipt_id": self._receipt_id(item)}
-                    for item in state.get("typed_evidence") or []
-                ],
+                "receipts": receipts,
                 "unknown_effects": state.get("unknown_effects") or {},
                 "active_attempts": state.get("active_attempts") or {},
                 "instruction": "Choose the next action from these facts; repeating an action is allowed. "
                     "Compiler errors are feedback for repair. Complete all user-required results, "
                     "then answer normally, distinguishing observed results from uncertainty.",
-            }, ensure_ascii=False) + "]"
+            }
+            if not live_history:
+                payload["objective"] = state["objective"]
+            if failures:
+                payload["provider_invocation_failed_before_effect"] = failures
+            if metadata_only and not live_history:
+                # Count distinct attempts, never promote a metadata-only
+                # success to proof of an effect or of the overall objective.
+                payload["successful_attempts_without_result_details"] = len(metadata_only)
+            return "[Internal continuation of the same original objective. " + json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":"),
+            ) + "]"
         payload = {
             "event": "continue_same_user_turn",
             "turn_id": self.turn_id,

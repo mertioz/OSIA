@@ -80,12 +80,20 @@ def project_visual_history(messages: list[dict], *, provider: str, model: str,
         remaining_bytes = min(remaining_bytes, policy.maximum_encoded_payload_bytes
                               - sum(_encoded_size(part) for part in current_images))
 
+    # A user can reattach the very image already selected from history.
+    # Prefer the current, owner-checked upload at its original detail level.
+    current_digests = {
+        part["content_hash"] for part in current_images
+        if part.get("type") == "image_ref" and part.get("source_type") == "user_upload"
+        and isinstance(part.get("content_hash"), str)
+        and part.get("content_hash")
+    }
     additions = []
     seen = set()
     for index, kind, turn_id, item in reversed(candidates):
         identity = str((item.get("id") if kind == "screenshot" else item.get("image_id")) or "")
         digest = str(item.get("sha256") or item.get("content_hash") or identity)
-        if not identity or digest in seen:
+        if not identity or digest in seen or digest in current_digests:
             continue
         if len(seen) >= _MAX_HISTORY_IMAGES:
             break

@@ -72,13 +72,14 @@ def test_one_repair_dispatches_once_with_exact_provider_and_model(monkeypatch):
         '<tool_call>{"tool":"get_system_info","private_field":"SECRET"}</tool_call>',
         '<tool_call>{"tool":"get_system_info"}</tool_call>',
         "The repaired read completed.",
-        # WOR-303: one canonical continuation round when evidence is missing.
-        "The repaired read completed.",
     ], observations)
     final = agent.run("Read synthetic system info.", history=[], on_sentence=lambda _x: None)
     assert final == "The repaired read completed."
     assert dispatches == ["called"]
-    assert len(observations) == 4
+    # One invalid proposal, the repaired read, then the selected model's
+    # final. A verified receipt does not require an extra provider call.
+    assert len(observations) == 3
+    assert "synthetic system info" in observations[-1]["messages"]
     assert {(item["provider"], item["model"]) for item in observations} == {
         ("repair-provider", "repair-model")
     }
@@ -104,11 +105,11 @@ def test_second_invalid_call_allows_new_valid_call(monkeypatch):
         '<tool_call>{"tool":"get_system_info","extra":"SECOND_SECRET"}</tool_call>',
         '<tool_call>{"tool":"get_system_info"}</tool_call>',
         'The valid read completed.',
-        'The valid read completed.',
     ], observations)
     final = agent.run("Read synthetic system info.", history=[], on_sentence=lambda _x: None)
     assert dispatches == ["called"]
-    assert len(observations) == 5
+    assert len(observations) == 4
+    assert "unexpected" in observations[-1]["messages"]
     assert final == "The valid read completed."
     assert final != WAITING_TOOL_RESULT
     exported = json.dumps(agent.exported_history(), ensure_ascii=False)
