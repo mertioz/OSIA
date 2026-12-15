@@ -335,6 +335,7 @@ class SlashCommandPalette(QFrame):
                 "provider_id": model["provider_id"], "model_id": model["model_id"],
                 "model_name": model["name"], "reasoning_level": level,
                 "reasoning_label": label, "name": label,
+                "description": i18n.t("reasoning.persistent_hint") if level == "persistent" else "",
             })
         title = "Raisonnement" if self._locale == "fr" else "Reasoning"
         self._show_rows(rows, f"{title} · {model['name']}")

@@ -4052,6 +4052,12 @@ class _ModelRow(QFrame):
 
     def _option_label(self, option: dict) -> str:
         key = option.get("label_key")
+        if key is None and self._provider == "chatgpt_account":
+            # Raw account snapshots have IDs but no OSIA translation keys.
+            level = option.get("id")
+            candidate = "reasoning.default" if level == "auto" else f"reasoning.{level}"
+            if candidate in i18n.TRANSLATIONS:
+                key = candidate
         if key:
             return i18n.t(str(key))
         return str(option.get("label") or option.get("id") or "")
@@ -4129,6 +4135,9 @@ class _ModelRow(QFrame):
             label = self._option_label(option)
             prefix = "\u2713 " if option_id == current else "   "
             action = menu.addAction(prefix + label)
+            if option_id == "persistent":
+                menu.setToolTipsVisible(True)
+                action.setToolTip(i18n.t("reasoning.persistent_hint"))
             action.triggered.connect(
                 lambda _checked=False, oid=option_id: self._set_reasoning_option(oid)
             )

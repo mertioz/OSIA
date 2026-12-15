@@ -158,6 +158,7 @@ def test_recent_openai_contracts_are_api_only_and_preserve_efforts(mid, price):
     phone = mobile._mobile_model(mobile.build_model_inventory([found], {"openai"})[0])
     assert [item["id"] for item in phone["reasoning"]["options"]] == [
         "auto", "low", "medium", "high", "xhigh", "max",
+        *(["persistent"] if mid == "gpt-6.3-astra" else []),
     ]
     assert reasoning.build_reasoning_kwargs("openai", mid, {"default": "max"}) == {"reasoning_effort": "max"}
     assert chat_status.model_pricing("openai", mid)["input_per_million"] == price

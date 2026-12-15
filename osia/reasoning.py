@@ -18,6 +18,15 @@ from osia.models import provider_for_model
 
 _LOG = logging.getLogger(__name__)
 
+PERSISTENT_MODEL = "gpt-6.3-astra"
+PERSISTENT_HOURS = 24
+_PERSISTENT_GUIDE = "https://developers.openai.com/api/docs/guides/persistent-reasoning"
+
+
+def openai_persistent_reasoning() -> dict:
+    """Return fresh Responses options. Codex has its own model/list effort."""
+    return {"experimental": {"persistent": {"deadline": f"{PERSISTENT_HOURS}h"}}}
+
 
 def _option(
     option_id: str,
@@ -228,13 +237,18 @@ _register(
 )
 
 
-for _model in ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra"):
+for _model in (PERSISTENT_MODEL, "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra"):
     _register(
         MODEL_REASONING_CAPABILITIES, "openai", (_model,),
         _options(_AUTO_OPTION, *[_option(level, level.title(), {"reasoning_effort": level})
                                  for level in ("low", "medium", "high", "xhigh", "max")]),
         f"https://developers.openai.com/api/docs/models/{_model}",
     )
+# Persistent is mutually exclusive with fixed effort. The Responses adapter
+# attaches the hosted clock alongside OSIA's native function tools.
+MODEL_REASONING_CAPABILITIES[("openai", PERSISTENT_MODEL)]["options"].append(
+    _option("persistent", "Persistent", {"reasoning": openai_persistent_reasoning()})
+)
 _register(
     MODEL_REASONING_CAPABILITIES, "openai", ("gpt-5.3-codex",),
     _options(_AUTO_OPTION, *[_option(level, level.title(), {"reasoning_effort": level})
@@ -378,7 +392,7 @@ def _account_capability(model_id: str) -> dict | None:
     for effort in entry.get("supportedReasoningEfforts") or []:
         provider_effort = str(effort.get("id") or "").strip().lower()
         effort_id = normalize_level(provider_effort)
-        if effort_id == "auto":
+        if effort_id == "auto" or (effort_id == "persistent" and model_id != PERSISTENT_MODEL):
             continue
         label = "Extra high" if effort_id == "xhigh" else effort_id.title()
         options.append(
@@ -538,7 +552,10 @@ def _resolve_selection(provider, model, settings=None) -> dict:
         "selection_source": source,
         "mapping_state": "accepted" if accepted else "rejected",
         "options": options,
-        "evidence": str((capability or {}).get("evidence") or ""),
+        "evidence": (
+            _PERSISTENT_GUIDE if provider_id == "openai" and effective == "persistent"
+            else str((capability or {}).get("evidence") or "")
+        ),
         "provider_default": str((capability or {}).get("provider_default") or ""),
     }
 
@@ -607,11 +624,17 @@ def build_reasoning_request(provider, model, settings=None) -> dict:
     resolved = _resolve_selection(provider, model, settings)
     if resolved["provider_id"] == "deepseek" and resolved["mapping_state"] == "rejected":
         raise ValueError("ERROR: unsupported DeepSeek reasoning mode; choose Default, Non-thinking, Low, High or Max.")
-    kwargs = (
-        _option_kwargs(resolved["options"], resolved["effective"])
-        if resolved["effective"] != "auto"
-        else {}
-    )
+    wire_option = resolved["effective"]
+    if (
+        resolved["provider_id"] == "chatgpt_account"
+        and wire_option == "auto"
+        and "persistent" in _known_option_ids(resolved["options"])
+        and resolved["provider_default"] != "persistent"
+    ):
+        # Codex keeps turn/start effort on the thread. Explicitly restore its
+        # advertised default so leaving Persistent also works on resumed chats.
+        wire_option = resolved["provider_default"] or "auto"
+    kwargs = _option_kwargs(resolved["options"], wire_option) if wire_option != "auto" else {}
     parameters = _provider_parameters(kwargs)
     primary = _primary_parameter(parameters)
     diagnostic = {

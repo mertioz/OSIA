@@ -3223,6 +3223,22 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "de": "Max",
         "es": "M\u00e1ximo",
     },
+    "reasoning.persistent": {
+        "en": "∞ Persistent",
+        "fr": "∞ Persistant",
+        "zh": "∞ 持续模式",
+        "ja": "∞ 継続モード",
+        "de": "∞ Ausdauernd",
+        "es": "∞ Persistente",
+    },
+    "reasoning.persistent_hint": {
+        "en": "Long tasks may use many more tokens.",
+        "fr": "Les tâches longues peuvent consommer beaucoup plus de jetons.",
+        "zh": "长时间任务可能会消耗更多令牌。",
+        "ja": "長時間のタスクではトークン消費が大幅に増える場合があります。",
+        "de": "Lange Aufgaben können deutlich mehr Tokens verbrauchen.",
+        "es": "Las tareas largas pueden consumir muchos más tokens.",
+    },
     "reasoning.xhigh": {
         "en": "Extra high",
         "fr": "Tr\u00e8s \u00e9lev\u00e9",

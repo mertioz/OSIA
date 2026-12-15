@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import urlparse
 
+from osia.reasoning import PERSISTENT_MODEL
 from osia.runtime import resource_path, is_frozen
 from osia.tool_contracts import BROWSER_FAMILY_TOOL_NAMES, BROWSER_VERIFY_TOOL_NAMES
 from osia.version import PRODUCT_VERSION
@@ -528,6 +529,7 @@ class _TurnAttempt:
     client_request_id: str = ""
     final_response_message_id: str = ""
     model_id: str = ""
+    persistent_reasoning: bool = False
     user_request: str = ""
     events: queue.Queue = field(default_factory=queue.Queue)
     turn_id: str | None = None
@@ -4320,6 +4322,18 @@ class AppServerClient:
                             native_tool_call=native_tool_call,
                         )
                     return
+            if item_type == "sleep":
+                # Codex owns the interruptible clock.sleep. This is a display
+                # item, never a request to block OSIA's notification reader.
+                if attempt is None:
+                    return  # A stale sleep must not interrupt a newer turn.
+                duration = item.get("durationMs")
+                if (
+                    attempt.persistent_reasoning
+                    and isinstance(item.get("id"), str) and item_id
+                    and type(duration) is int and 0 <= duration < 2**64
+                ):
+                    return
             if item_type in _FORBIDDEN_ITEM_TYPES or item_type not in _SAFE_ITEM_TYPES:
                 self._mark_unsafe(params, f"native_item:{item_type or 'unknown'}")
             return
@@ -4964,6 +4978,11 @@ class AppServerClient:
         output_schema: dict | None = None,
         application_context: str = "",
     ) -> TurnResult:
+        if effort == "persistent" and model != PERSISTENT_MODEL:
+            raise AppServerError(
+                "ERROR: Persistent reasoning requires GPT-6.3 Astra.",
+                allow_fallback=False, category="invalid_input",
+            )
         turn_content = content if content is not None else text
         if turn_content is None:
             raise AppServerError(
@@ -4979,6 +4998,7 @@ class AppServerClient:
             client_request_id=str(client_request_id or ""),
             final_response_message_id=str(final_response_message_id or ""),
             model_id=str(model or "unknown"),
+            persistent_reasoning=effort == "persistent",
             effective_model_id=str(model or "unknown"),
             user_request=_latest_user_text(turn_content),
         )
@@ -5160,10 +5180,16 @@ class AppServerClient:
             if staged_deliveries and attempt.model_successor_observed:
                 self._acknowledge_local_image_deliveries(attempt)
 
-            deadline = time.monotonic() + timeout
+            # Persistent turns end at the native deadline, completion or
+            # cancellation. Continue checking process liveness every second.
+            deadline = None if attempt.persistent_reasoning else time.monotonic() + timeout
             provider_error = None
             while True:
-                remaining = deadline - time.monotonic()
+                now = time.monotonic()
+                if deadline is None and (attempt.deferred_done is not None or attempt.interrupt_sent):
+                    # Bound only late output delivery or interrupt acknowledgement.
+                    deadline = now + timeout
+                remaining = 1.0 if deadline is None else deadline - now
                 if remaining <= 0:
                     self.cancel_turn(thread_id=thread_id, turn_id=attempt.turn_id)
                     output_waiting = bool(
@@ -5214,7 +5240,8 @@ class AppServerClient:
                 elif kind == "dynamic_tool_call" and isinstance(payload, dict):
                     tool_started = time.monotonic()
                     self._resolve_dynamic_tool_call(attempt, payload)
-                    deadline += max(0.0, time.monotonic() - tool_started)
+                    if deadline is not None:
+                        deadline += max(0.0, time.monotonic() - tool_started)
                 elif kind == "error" and isinstance(payload, AppServerError):
                     payload.output_started = attempt.output_started
                     payload.native_action = (
@@ -5595,6 +5622,8 @@ class AppServerClient:
             if not turn_id:
                 turn_id = attempt.turn_id if attempt else None
             if attempt is not None and turn_id and attempt.turn_id == turn_id:
+                if attempt.persistent_reasoning:
+                    attempt.interrupt_sent = True
                 attempt.dynamic_replies_closed.set()
         if not turn_id:
             return

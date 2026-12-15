@@ -9,7 +9,10 @@ from copy import deepcopy
 import json
 from types import SimpleNamespace as NS
 
-from openai import APIError
+import httpx
+from openai import APIError, BaseModel
+
+from osia.reasoning import PERSISTENT_HOURS, PERSISTENT_MODEL, openai_persistent_reasoning
 
 
 def native_tools():
@@ -37,7 +40,9 @@ def input_items(messages):
 
         for part in parts:
             kind = part.get("type")
-            if role == "assistant" and kind in {"reasoning", "function_call", "message"}:
+            if role == "assistant" and kind in {
+                "reasoning", "function_call", "message", "clock_call", "clock_call_output",
+            }:
                 flush()
                 result.append(deepcopy(part))
             elif role == "user" and kind == "function_call_output":
@@ -78,10 +83,20 @@ def response_message(payload):
     )
 
 
+def _payload(value, persistent):
+    if persistent and isinstance(value, BaseModel):
+        # Older SDKs parse clock items as another union member. Only replay
+        # fields actually sent by the API, without synthetic nulls or warnings
+        # containing private output. The hosted clock needs no local dispatch.
+        return value.to_dict(warnings=False)
+    return value.model_dump() if hasattr(value, "model_dump") else value
+
+
 class ResponsesStream:
-    def __init__(self, raw, *, public_reasoning_text=False):
+    def __init__(self, raw, *, public_reasoning_text=False, persistent=False):
         self.raw, self.message = raw, None
         self.public_reasoning_text = public_reasoning_text
+        self.persistent = persistent
 
     def close(self):
         self.raw.close()
@@ -90,7 +105,7 @@ class ResponsesStream:
         complete, summaries = False, {}
         try:
             for event in self.raw:
-                data = event.model_dump() if hasattr(event, "model_dump") else event
+                data = _payload(event, self.persistent)
                 kind = data.get("type")
                 delta = NS(content=None, tool_calls=None)
                 if kind in {"response.output_text.delta", "response.refusal.delta"}:
@@ -134,6 +149,17 @@ class ResponsesClient:
         from osia.models import model_metadata
 
         metadata = model_metadata(self.provider, model) or {}
+        requested = kwargs.get("reasoning")
+        experimental = requested.get("experimental") if isinstance(requested, dict) else None
+        persistent = isinstance(experimental, dict) and "persistent" in experimental
+        if reasoning_effort == "persistent":
+            raise ValueError("Persistent is not a fixed reasoning effort in the Responses API.")
+        if persistent and (
+            self.provider != "openai" or model != PERSISTENT_MODEL
+            or metadata.get("api_protocol") != "responses"
+            or reasoning_effort is not None or requested != openai_persistent_reasoning()
+        ):
+            raise ValueError("Persistent requires GPT-6.3 Astra on OpenAI Responses without a fixed effort.")
         if metadata.get("api_protocol") != "responses":
             if reasoning_effort is not None:
                 kwargs["reasoning_effort"] = reasoning_effort
@@ -148,7 +174,15 @@ class ResponsesClient:
         reasoning = {"summary": "auto"} if (
             self.provider == "openai" and metadata.get("request_reasoning_summary", True)
         ) else {}
-        if reasoning_effort is not None:
+        if persistent:
+            reasoning.update(requested)
+            body["tools"].append({"type": "clock"})
+            # Keep the connection, pool and write limits. One inference can
+            # legitimately be silent for the provider's entire deadline.
+            timeout = httpx.Timeout(self.timeout if timeout is None else timeout)
+            if timeout.read is not None:
+                timeout.read += PERSISTENT_HOURS * 3600
+        elif reasoning_effort is not None:
             reasoning["effort"] = reasoning_effort
         if reasoning:
             body["reasoning"] = reasoning
@@ -156,9 +190,9 @@ class ResponsesClient:
             body["timeout"] = timeout
         response = self.http_client.responses.create(**body)
         if native_stream:
-            return ResponsesStream(response, public_reasoning_text=bool(
+            return ResponsesStream(response, persistent=persistent, public_reasoning_text=bool(
                 self.provider == "xai" and metadata.get("public_reasoning_text")))
-        payload = response.model_dump()
+        payload = _payload(response, persistent)
         if payload.get("status") == "failed":
             raise APIError("Responses request failed", request=None, body=None)
         message = response_message(payload)
