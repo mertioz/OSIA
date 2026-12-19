@@ -14,7 +14,7 @@ Protocol (JSON over WebSocket, port 8765):
     {"type": "new_chat"}                                               # "Nouveau chat" voice command relayed from mobile; resets server state like new_conversation, then broadcasts new_chat to other devices (WOR-10)
     {"type": "delete_conversation",  "id": "..."}
     {"type": "rename_conversation",  "id": "...", "title": "..."}       # WOR-76: rename a conversation; acks {conversation_renamed, success}, then sends the refreshed list to the caller and broadcasts it to other devices
-    {"type": "get_models"}
+    {"type": "get_models", "catalogue_only": true}  # omit redundant flat rows
     {"type": "set_model",            "provider": "...", "model": "..."}
     {"type": "set_model_reasoning",  "provider": "...", "model": "...", "reasoning": "..."}
     {"type": "get_chatgpt_account"}
@@ -91,7 +91,6 @@ import traceback
 import unicodedata
 import wave
 from collections import OrderedDict, deque
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -100,7 +99,7 @@ import psutil
 import soundfile as sf
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request
 
-from osia import chat_routing, conversations, document_sources, i18n
+from osia import conversations, document_sources, i18n
 from osia.attachments import (
     ATTACHMENT_CHUNK_BYTES,
     ATTACHMENT_EVENT_TYPES,
@@ -142,7 +141,6 @@ from osia.server.text_coalescer import AssistantTextCoalescer
 from osia.turn_context import (
     TurnContext,
     ValidatedLiveAssistantChunk,
-    fixed_turn_context,
     localized_text,
     log_final,
     normalize_locale,
@@ -343,9 +341,9 @@ def _log_active_model() -> None:
             model = selected
             source = "settings.json (selected_model)"
         else:
-            model = DEFAULT_MODEL
-            provider = "ollama"
-            source = "agent default (no selected_model in settings)"
+            from osia.models import preferred_local_model
+            provider, model = preferred_local_model(settings) or ("ollama", DEFAULT_MODEL)
+            source = "local default pending turn discovery"
 
         print("=" * 70)
         print(f"[OSIA Server] Active model: {model}")
@@ -781,6 +779,7 @@ _EVENT_ID_PREFIX = "event-"
 _MESSAGE_ID_PREFIX = "message-"
 _CLIENT_REQUEST_ID_MAX = 128
 _TURN_PROGRESS_INTERVAL_SECONDS = 10.0
+# Legacy fixture names. DurableTransportStore alone sequences live events.
 _TURN_EVENT_SEQUENCE_DIR = CONFIG_DIR / "turn_event_sequences"
 _TURN_EVENT_SEQUENCE_LOCK = threading.RLock()
 _DURABLE_TRANSPORT = get_durable_transport_store()
@@ -812,11 +811,12 @@ class _OutboundChannel:
 
     __slots__ = (
         "_closed", "_durable_buffer", "_durable_client_id",
-        "_durable_ready", "_queue", "_text_coalescer",
+        "_durable_ready", "_queue", "_text_coalescer", "catalogue_only",
     )
 
     def __init__(self) -> None:
         self._queue: asyncio.Queue = asyncio.Queue()
+        self.catalogue_only = False
         self._closed = False
         self._durable_buffer: list[dict] = []
         self._durable_client_id = ""
@@ -1647,105 +1647,13 @@ def _new_turn_id() -> str:
     return _TURN_ID_PREFIX + secrets.token_hex(16)
 
 
-@contextmanager
-def _turn_event_sequence_process_lock(path: Path):
-    """Serialize one sequence reservation across overlapping server processes."""
-
-    lock_path = path.with_suffix(path.suffix + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as handle:
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
-        handle.seek(0)
-        if sys.platform == "win32":
-            import msvcrt
-
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
-def _next_durable_turn_event_sequence(turn_meta: dict) -> int:
-    """Reserve one monotonic sequence before a canonical event can be sent."""
-
-    binding = {
-        key: str(turn_meta.get(key) or "").strip()
-        for key in (
-            "conversation_id", "request_id", "turn_id", "run_id",
-            "provider_id", "model_id", "effective_reasoning",
-        )
-    }
-    if any(not value for value in binding.values()):
-        raise ValueError("turn event sequence binding is incomplete")
-    digest = hashlib.sha256(
-        binding["turn_id"].encode("utf-8")
-    ).hexdigest()
-    path = _TURN_EVENT_SEQUENCE_DIR / f"{digest}.json"
-    with _TURN_EVENT_SEQUENCE_LOCK, _turn_event_sequence_process_lock(path):
-        stored_sequence = 0
-        try:
-            persisted = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            persisted = None
-        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
-            raise RuntimeError("turn event sequence state is unreadable") from exc
-        if isinstance(persisted, dict):
-            persisted_binding = persisted.get("binding")
-            if persisted_binding != binding:
-                raise ValueError("turn event sequence binding changed")
-            try:
-                stored_sequence = max(0, int(persisted.get("sequence") or 0))
-            except (TypeError, ValueError, OverflowError):
-                raise ValueError("turn event sequence state is invalid")
-        current_sequence = max(
-            0,
-            int(turn_meta.get("_event_sequence") or 0),
-            stored_sequence,
-        )
-        if current_sequence == 0:
-            # Legacy turns did not persist their last sequence. A microsecond
-            # epoch is above their small counters and remains within int64.
-            current_sequence = time.time_ns() // 1_000
-        sequence = current_sequence + 1
-        state = {"binding": binding, "sequence": sequence}
-        _TURN_EVENT_SEQUENCE_DIR.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(
-            path.name + f".{os.getpid()}.{secrets.token_hex(6)}.tmp"
-        )
-        temporary.write_text(
-            json.dumps(
-                state,
-                sort_keys=True,
-                ensure_ascii=True,
-                separators=(",", ":"),
-            ),
-            encoding="utf-8",
-        )
-        os.replace(temporary, path)
-        turn_meta["_event_sequence"] = sequence
-        return sequence
-
-
-def _resolve_chat_route_binding(turn_directives=None, *, task_text="") -> dict[str, str]:
+def _resolve_chat_route_binding(turn_directives=None, *, task_text="", require_vision=False) -> dict[str, str]:
     from osia.agent import MODEL as DEFAULT_MODEL
     from osia.config import load_settings
     from osia.task_router import resolve_chat_route_binding
 
     return resolve_chat_route_binding(
-        load_settings(), DEFAULT_MODEL, turn_directives, task_text=task_text,
+        load_settings(), DEFAULT_MODEL, turn_directives, task_text=task_text, require_vision=require_vision,
     )
 
 
@@ -1755,10 +1663,11 @@ def _new_turn_meta(
     *,
     turn_directives=None,
     task_text: str = "",
+    require_vision: bool = False,
 ) -> dict:
     request_id = client_request_id or ""
     turn_id = _new_turn_id()
-    route = _resolve_chat_route_binding(turn_directives, task_text=task_text)
+    route = _resolve_chat_route_binding(turn_directives, task_text=task_text, require_vision=require_vision)
     from osia.turn_terminality import live_process_identity
 
     _owner_alive, owner_process_identity = live_process_identity(os.getpid())
@@ -1785,6 +1694,19 @@ def _new_turn_meta(
         "_post_turn_media_owner_pid": os.getpid(),
         "_post_turn_media_owner_process_identity": owner_process_identity,
     }
+
+
+def _prepare_turn_meta(*args, **kwargs) -> dict:
+    """Run cold discovery on a worker, before committing the exact turn route."""
+    from osia.config import load_settings
+    from osia.models import LOCAL_PROVIDERS, get_local_models
+
+    override = getattr(kwargs.get("turn_directives"), "model_override", None)
+    if override is None:
+        settings = load_settings()
+        if not settings.get("selected_model") or settings.get("selected_model_provider") in LOCAL_PROVIDERS:
+            get_local_models()
+    return _new_turn_meta(*args, **kwargs)
 
 
 def _bind_pre_agent_cancellation_authority(turn_meta: dict) -> None:
@@ -1836,36 +1758,6 @@ def _bind_pre_agent_cancellation_authority(turn_meta: dict) -> None:
     turn_meta["_terminality_cancel"] = _request
 
 
-def _turn_fields(turn_meta: dict | None) -> dict:
-    if not isinstance(turn_meta, dict):
-        return {}
-    fields = {}
-    req_id = str(
-        turn_meta.get("request_id")
-        or turn_meta.get("client_request_id")
-        or ""
-    )
-    turn_id = str(turn_meta.get("turn_id") or "")
-    run_id = str(turn_meta.get("run_id") or turn_id)
-    if req_id:
-        fields["request_id"] = req_id
-        fields["client_request_id"] = req_id
-    if turn_id:
-        fields["turn_id"] = turn_id
-    if run_id:
-        fields["run_id"] = run_id
-    route = {
-        key: str(turn_meta.get(key) or "").strip()
-        for key in ("provider_id", "model_id", "effective_reasoning")
-    }
-    if all(route.values()):
-        fields.update(route)
-    language = normalize_locale(turn_meta.get("language"))
-    if language:
-        fields["language"] = language
-    return fields
-
-
 def _turn_event_frame(
     turn_meta: dict,
     event_type: str,
@@ -1899,11 +1791,7 @@ def _turn_event_frame(
         provider_id, model_id, effective_reasoning,
     )):
         raise ValueError("turn event correlation or route binding is incomplete")
-    event_payload = {
-        "provider_id": provider_id,
-        "model_id": model_id,
-        "effective_reasoning": effective_reasoning,
-    }
+    event_payload = {}
     language = normalize_locale(turn_meta.get("language"))
     if language:
         event_payload["language"] = language
@@ -5684,6 +5572,24 @@ async def _broadcast_memory_updated(
             _WS_CLIENTS.discard(client)
 
 
+def _model_catalogue_frame(catalogue: dict, *, catalogue_only=False, refreshing=False) -> dict:
+    """One provider-grouped snapshot. Legacy clients still receive flat rows."""
+    frame = {
+        "type": "models_list",
+        "catalogue": {
+            "version": catalogue["version"], "providers": catalogue["providers"],
+            "refreshing": refreshing,
+        },
+        "current": catalogue["current"],
+        "current_provider": catalogue["currentProvider"],
+        "current_is_default": catalogue.get("currentIsDefault", False),
+        "account": catalogue["account"],
+    }
+    if not catalogue_only:
+        frame["models"] = catalogue["models"]
+    return frame
+
+
 async def _broadcast_mobile_catalogue(
     *, refresh_account: bool, include_account_state: bool = False
 ) -> dict:
@@ -5697,30 +5603,19 @@ async def _broadcast_mobile_catalogue(
         catalogue = await asyncio.to_thread(
             build_catalogue,
             refresh_local=False,
-            refresh_account=refresh_account,
+            refresh_account=refresh_account, cached_account=not refresh_account,
         )
-        frames = [{
-            "type": "models_list",
-            "catalogue": {
-                "version": catalogue["version"],
-                "providers": catalogue["providers"],
-            },
-            "models": catalogue["models"],
-            "current": catalogue["current"],
-            "current_provider": catalogue["currentProvider"],
-            "account": catalogue["account"],
-        }]
-        if include_account_state:
-            frames.append({
-                "type": "chatgpt_account_state",
-                "account": catalogue["account"],
-            })
-        for frame in frames:
-            for client in list(_WS_CLIENTS):
-                try:
-                    await client.send_json(frame)
-                except Exception:
-                    _WS_CLIENTS.discard(client)
+        for client in list(_WS_CLIENTS):
+            try:
+                await client.send_json(_model_catalogue_frame(
+                    catalogue, catalogue_only=getattr(client, "catalogue_only", False),
+                ))
+                if include_account_state:
+                    await client.send_json({
+                        "type": "chatgpt_account_state", "account": catalogue["account"],
+                    })
+            except Exception:
+                _WS_CLIENTS.discard(client)
         return catalogue
 
 
@@ -5732,9 +5627,10 @@ async def internal_mobile_catalogue_changed(request: Request):
         return {"ok": False, "error": "forbidden"}
     # Desktop and the WebSocket server may be separate processes. The server
     # must invalidate its own account listing before replying to paired clients.
-    from osia.models import invalidate_remote_models
+    from osia.models import invalidate_remote_models, invalidate_local_models_cache
     from osia.mobile_model_catalogue import request_remote_refresh
 
+    invalidate_local_models_cache(discard_snapshot=True)
     invalidate_remote_models()
     if _WS_CLIENTS:
         loop = asyncio.get_running_loop()
@@ -5772,6 +5668,8 @@ async def internal_desktop_settings_changed(request: Request):
             from osia.utils.assets import autostart_enabled
             cfg["desktop_autostart_enabled"] = await asyncio.to_thread(autostart_enabled)
         await _broadcast_config({"type": "config", "config": cfg})
+        if request.query_params.get("models") == "1":
+            await _broadcast_mobile_catalogue(refresh_account=False)
     return {"ok": True}
 
 
@@ -7032,7 +6930,7 @@ def _close_agent_client(agent) -> None:
     — the OpenAI client is uncancellable from here and closing one in use would
     break the in-flight turn."""
     try:
-        client = getattr(agent, "client", None)
+        client = vars(agent).get("client")
         if client is not None:
             client.close()
     except Exception:
@@ -7040,31 +6938,13 @@ def _close_agent_client(agent) -> None:
 
 
 def _agent_needs_model_apply(agent, selected_model: str) -> bool:
-    """Whether ``agent``'s client must be (re)built via ``set_model`` for
-    ``selected_model`` this turn.
-
-    Perf fix #3 reuses one OSIAAgent across the serialized turns of a single
-    conversation, so ``set_model`` — which constructs a fresh ``OpenAI()``
-    client (SSL context + certifi load, ~100-300 ms on Windows) — must run ONLY
-    when the agent does not already hold a *clean primary* client for exactly
-    this model. "Clean primary" = the last model we applied is this one, the
-    agent is still on it (the task-hierarchy router can switch ``self.model``
-    mid-turn), the API-key cursor is back at the primary key, and the endpoint
-    is the primary (not a Bloc-5 fallback). ANY drift -> rebuild, which is
-    exactly what the old per-message ``OSIAAgent() + set_model`` did every turn,
-    so behaviour (per-turn reset to the primary key/endpoint and a fresh key
-    chain) is preserved on every non-hot path; only the redundant rebuild on the
-    hot path (same model, no prior error) is skipped.
-    """
-    if getattr(agent, "_applied_selected_model", None) != selected_model:
-        return True                       # first turn for this agent, or model changed
-    if getattr(agent, "model", None) != selected_model:
-        return True                       # a prior turn's router left a different model
-    if getattr(agent, "_api_key_index", 0) != 0:
-        return True                       # a prior turn rotated to a fallback API key
-    if getattr(agent, "_active_base_url", None) != getattr(agent, "_primary_base_url", None):
-        return True                       # a prior turn fell back to the secondary endpoint
-    return False
+    """Reapply credentials on first use, invalidation, key or endpoint drift."""
+    return (
+        getattr(agent, "_applied_selected_model", None) != selected_model
+        or getattr(agent, "model", None) != selected_model
+        or getattr(agent, "_api_key_index", 0) != 0
+        or getattr(agent, "_active_base_url", None) != getattr(agent, "_primary_base_url", None)
+    )
 
 
 _SERVER_CRON_MANAGER = None
@@ -7082,7 +6962,7 @@ def _server_run_cron_task(
     """Run one scheduled task from the background mobile server process."""
 
     global _SERVER_CRON_AGENT
-    from osia.agent import OSIAAgent, clean_response
+    from osia.agent import OSIAAgent, strip_tool_artifacts
     from osia import scheduled_tasks
 
     if scheduled_execution and scheduled_tasks.occurrence_stop_requested(scheduled_execution):
@@ -7131,7 +7011,7 @@ def _server_run_cron_task(
                     history=history,
                     current_conversation_id=conversation_id,
                 )
-            display = clean_response(reply or "")
+            display = strip_tool_artifacts(reply or "")
             conversations.commit_message(
                 conversation_id,
                 "user",
@@ -7169,7 +7049,7 @@ def _server_run_cron_task(
                     task_text,
                     turn_id=terminal_turn_id,
                 )
-            display = clean_response(reply or "")
+            display = strip_tool_artifacts(reply or "")
         terminal = agent.terminality_result(terminal_turn_id)
         terminal_state = scheduled_tasks.scheduled_turn_status(terminal)
         if conversation_stale:
@@ -7624,19 +7504,9 @@ async def websocket_endpoint(ws: WebSocket):
         if refreshing and not catalogue["models"]:
             # Older phones treat an empty frame as a final, empty inventory.
             return previous
-        frame = {
-            "type": "models_list",
-            "catalogue": {
-                "version": catalogue["version"],
-                "providers": catalogue["providers"],
-                "refreshing": refreshing,
-            },
-            # Backward-compatible flat view for existing mobile consumers.
-            "models": catalogue["models"],
-            "current": catalogue["current"],
-            "current_provider": catalogue["currentProvider"],
-            "account": catalogue["account"],
-        }
+        frame = _model_catalogue_frame(
+            catalogue, catalogue_only=out.catalogue_only, refreshing=refreshing,
+        )
         if frame != previous:
             await out.send_json(frame)
         return frame
@@ -7780,7 +7650,7 @@ async def websocket_endpoint(ws: WebSocket):
                             await out.send_json({"type": "config", "config": cfg})
                     if changed.intersection({"selected_model", "selected_model_provider"}):
                         await _send_model_catalogue(
-                            refresh_local=False, refresh_account=False
+                            cached_only=True
                         )
                     if not canonical_config_again:
                         break
@@ -9405,6 +9275,7 @@ async def websocket_endpoint(ws: WebSocket):
 
             # --- Models ---
             if msg_type == "get_models":
+                out.catalogue_only = msg.get("catalogue_only") is True
                 if models_read_task is None or models_read_task.done():
                     models_read_task = _schedule_socket_response(_respond_models())
                 else:
@@ -10630,7 +10501,7 @@ async def websocket_endpoint(ws: WebSocket):
                                 f"type={capability['type_label']} state={capability['state']}]"
                                 f"\n\n{display_prompt}"
                             )
-                            turn_meta = _new_turn_meta(_conv, client_request_id)
+                            turn_meta = await asyncio.to_thread(_prepare_turn_meta, _conv, client_request_id)
                             turn_meta["_document_owner_device"] = mobile_device_id
                             turn_meta["_execution_origin_ref"] = (
                                 authorization_origin_ref
@@ -11069,11 +10940,12 @@ async def websocket_endpoint(ws: WebSocket):
                         persisted_user_content = user_text
                     turn_meta = None
                     try:
-                        turn_meta = _new_turn_meta(
-                            _conv,
+                        turn_meta = await asyncio.to_thread(
+                            _prepare_turn_meta, _conv,
                             client_request_id,
                             turn_directives=turn_directives,
                             task_text=(user_text if not created_source_refs and not turn_image_artifacts else ""),
+                            require_vision=bool(turn_image_artifacts),
                         )
                         turn_meta["_document_owner_device"] = mobile_device_id
                         turn_meta["_execution_origin_ref"] = (
@@ -11427,7 +11299,7 @@ async def websocket_endpoint(ws: WebSocket):
                         continue
                     _pf = list(audio_candidate_files)
                     _pf_names = dict(audio_candidate_names)
-                    turn_meta = _new_turn_meta(_conv, client_request_id)
+                    turn_meta = await asyncio.to_thread(_prepare_turn_meta, _conv, client_request_id)
                     turn_meta["_document_owner_device"] = mobile_device_id
                     turn_meta["_execution_origin_ref"] = (
                         authorization_origin_ref
@@ -11795,7 +11667,7 @@ class _LiveAssistantChunkGuard:
         self._accepted: list[str] = []
 
     def accept(self, value) -> str:
-        from osia.agent import clean_response, strip_raw_tool_tags
+        from osia.agent import strip_tool_artifacts
         from osia.tool_attempts import is_internal_tool_control_text
 
         if not isinstance(value, ValidatedLiveAssistantChunk):
@@ -11803,7 +11675,7 @@ class _LiveAssistantChunkGuard:
         raw = str(value or "").strip()
         if not raw or is_internal_tool_control_text(raw):
             return ""
-        cleaned = clean_response(strip_raw_tool_tags(raw)).strip()
+        cleaned = strip_tool_artifacts(raw)
         if not cleaned or is_internal_tool_control_text(cleaned):
             return ""
         self._accepted.append(cleaned)
@@ -12952,8 +12824,6 @@ async def _run_agent_and_respond(ws: "_OutboundChannel", text, history: list,
     # Track everything we've actually streamed to the client so we can
     # detect a missing tail at the end of the run.
     sent_chunks: list[str] = []
-    provisional_chunks: list[str] = []
-    live_chunk_guard = _LiveAssistantChunkGuard(turn_context)
     tts_session: _ResponseTTSSession | None = None
     tts_enabled = (
         not isinstance(turn_meta, dict)
@@ -13106,11 +12976,6 @@ async def _run_agent_and_respond(ws: "_OutboundChannel", text, history: list,
                         )
                     },
                 )
-        selected_model = load_settings().get("selected_model")
-        # Only (re)build the client when the agent isn't already on a clean
-        # primary client for this model — the user switched models, a prior
-        # turn's router/key/endpoint fallback drifted it, or it's this agent's
-        # first turn. Otherwise skip the costly rebuild and reuse the client.
         if turn_directives is not None:
             from osia.slash_commands import apply_to_agent
 
@@ -13120,58 +12985,24 @@ async def _run_agent_and_respond(ws: "_OutboundChannel", text, history: list,
                     turn_directives.model_override.model_id
                 )
         if pinned_route:
-            from osia.models import PROVIDERS
-            from osia.reasoning import resolve_reasoning_option_id
+            from osia.task_router import apply_chat_route_binding
 
-            if pinned_provider not in PROVIDERS:
-                raise RuntimeError("persisted Chat provider is unavailable")
-            if agent.provider != pinned_provider or agent.model != pinned_model:
-                agent.set_model(pinned_model, provider=pinned_provider)
-            if agent.provider != pinned_provider or agent.model != pinned_model:
-                raise RuntimeError("persisted Chat route could not be restored")
-            resolved_reasoning = resolve_reasoning_option_id(
-                pinned_provider,
-                pinned_model,
-                settings={
-                    "default": pinned_reasoning,
-                    "providers": {},
-                    "models": {},
-                },
+            apply_chat_route_binding(
+                agent, pinned_provider, pinned_model, pinned_reasoning,
+                rebind=_agent_needs_model_apply(agent, pinned_model),
             )
-            if resolved_reasoning != pinned_reasoning:
-                raise RuntimeError(
-                    "persisted Chat reasoning route is unavailable"
-                )
-            agent._reasoning_override_for_turn = pinned_reasoning
             agent._applied_selected_model = pinned_model
-        elif (
-            turn_directives is None
-            and selected_model
-            and _agent_needs_model_apply(agent, selected_model)
-        ):
-            try:
-                agent.set_model(selected_model)
-                agent._applied_selected_model = selected_model
-            except Exception as e:
-                print(
-                    f"[OSIA Server] set_model({selected_model!r}) failed, "
-                    f"falling back to default {agent.model!r}: {e}"
-                )
+        elif turn_directives is None or turn_directives.model_override is None:
+            from osia.models import current_model_pair
+
+            provider, model = current_model_pair(load_settings())
+            if model and (agent.provider != provider or _agent_needs_model_apply(agent, model)):
+                agent.set_model(model, provider=provider)
+                agent._applied_selected_model = model
         print(
             f"[OSIA Server] ▶ agent.run history check: "
             f"len(session_history)={len(history)} before agent.run()"
         )
-        if history:
-            tail_preview = [
-                {
-                    "role": m.get("role"),
-                    "content": (str(m.get("content", ""))[:80] + "…")
-                    if len(str(m.get("content", ""))) > 80
-                    else str(m.get("content", "")),
-                }
-                for m in history[-2:]
-            ]
-            print(f"[OSIA Server]   last 2 history item count: {len(tail_preview)}")
         _ts(t0, "agent.run started",
             f"(model={agent.model}, provider={agent.provider}, "
             f"history={len(history)} msgs, TOOL_MAP={len(TOOL_MAP)} tools, "
@@ -13239,7 +13070,6 @@ async def _run_agent_and_respond(ws: "_OutboundChannel", text, history: list,
                 "user_cancelled"
             ):
                 return False
-            provisional_chunks.clear()
             turn_meta["_response_media_cancelled"] = True
             if tts_session is not None:
                 tts_session.cancel()
@@ -13328,7 +13158,6 @@ async def _run_agent_and_respond(ws: "_OutboundChannel", text, history: list,
             await chunk_queue.put(_SENTINEL)
             await sender_task
             await _drain_execution_trace()
-            provisional_chunks.clear()
             response_frame = _turn_event_frame(
                 turn_meta,
                 "response",
@@ -13762,7 +13591,6 @@ async def _run_agent_and_respond(ws: "_OutboundChannel", text, history: list,
                         await asyncio.wrap_future(future)
                     except Exception:
                         pass
-                provisional_chunks.clear()
                 if tts_session is not None:
                     tts_session.cancel()
                 current_task = asyncio.current_task()
@@ -13893,7 +13721,6 @@ async def _run_agent_and_respond(ws: "_OutboundChannel", text, history: list,
                 {"role": "user", "content": text},
             ], active_conv_id
         if callable(terminality_result) and not verified_terminal:
-            provisional_chunks.clear()
             if tts_session is not None:
                 tts_session.cancel()
                 cancelled_media_task = tts_session.task
@@ -14066,7 +13893,6 @@ async def _run_agent_and_respond(ws: "_OutboundChannel", text, history: list,
                 )
             return history + [{"role": "user", "content": text}], active_conv_id
         if isinstance(turn_meta, dict):
-            provisional_chunks.clear()
             error_text = (
                 str(verified_terminal.get("final_text") or "")
                 if isinstance(verified_terminal, dict) else
@@ -14272,7 +14098,6 @@ async def _run_agent_and_respond(ws: "_OutboundChannel", text, history: list,
             pass
     await chunk_queue.put(_SENTINEL)
     await sender_task
-    provisional_chunks.clear()
 
     # Strip any raw <tool_call>…</tool_call> blocks (tags AND JSON payload)
     # that survived the agent's own cleaning. This runs BEFORE the tail
@@ -14422,7 +14247,6 @@ async def _run_agent_and_respond(ws: "_OutboundChannel", text, history: list,
         print(f"[OSIA Server]   last 2 history item count: {len(tail_preview)}")
 
     if not response_text:
-        provisional_chunks.clear()
         print(
             "[WARN] empty canonical response — using localized safe fallback",
             flush=True,

@@ -305,7 +305,7 @@ def _install_stream(agent, items, counter):
     agent._stream_with_sentences = types.MethodType(fake_stream, agent)
 
 
-def test_provider_fallback_remains_available_before_any_execution(monkeypatch):
+def test_endpoint_fallback_keeps_the_selected_model_before_any_execution(monkeypatch):
     agent = OSIAAgent(lang="en")
     agent.provider = "provider_one"
     agent.model = "model_one"
@@ -321,23 +321,23 @@ def test_provider_fallback_remains_available_before_any_execution(monkeypatch):
             [("provider_one", "model_one"), ("provider_two", "model_two")],
         ),
     )
-    switches = []
-
-    def fake_set_model(model, provider=None):
-        agent.provider = provider or agent.provider
-        agent.model = model
-        switches.append((agent.provider, model))
-
-    monkeypatch.setattr(agent, "set_model", fake_set_model)
+    # WOR-303 keeps the selected model authoritative. Only a configured
+    # endpoint for this same provider may replace a failed connection.
+    endpoints = []
+    agent.client = object()
+    agent._fallback_base_url = "https://secondary.invalid/v1"
+    monkeypatch.setattr(agent, "set_model", lambda *_a, **_kw: pytest.fail("model switch"))
+    monkeypatch.setattr(
+        agent_module, "_chat_client",
+        lambda provider, url, *_: endpoints.append((provider, url)) or object(),
+    )
     rounds = []
     _install_stream(agent, [TimeoutError("synthetic transport timeout"), "Safe final."], rounds)
     final = agent.run("Read-only request.", history=[], on_sentence=lambda _x: None)
     assert final == "Safe final."
     assert len(rounds) == 2
-    assert switches == [
-        ("provider_one", "model_one"),
-        ("provider_two", "model_two"),
-    ]
+    assert endpoints == [("provider_one", "https://secondary.invalid/v1")]
+    assert (agent.provider, agent.model) == ("provider_one", "model_one")
 
 
 @pytest.mark.parametrize("provider", ["deepseek", "groq", "chatgpt_account", "openai"])

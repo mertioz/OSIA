@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+from copy import deepcopy
 import hashlib
 import json
 import math
@@ -375,6 +376,7 @@ class ChatGPTAccountProvider:
         )
         self._lock = threading.RLock()
         self._lifecycle_lock = threading.RLock()
+        self._model_refresh_lock = threading.Lock()
         self._models: list[dict] = []
         self._models_account_generation = getattr(self.client, "account_generation", 0)
         self._threads: dict[str, _ConversationState] = {}
@@ -430,25 +432,30 @@ class ChatGPTAccountProvider:
             }
 
     def list_models(self, *, force: bool = False) -> list[dict]:
+        # A concurrent reader can reuse the same completed refresh. Do not
+        # hold the conversation lock while waiting for the App Server.
         with self._lock:
-            cached = self.cached_models()
-            if cached and not force:
-                return cached
-        account_generation = getattr(self.client, "account_generation", 0)
-        models = self.client.list_models()
-        with self._lock:
-            if account_generation != getattr(self.client, "account_generation", 0):
-                self._models.clear()
-                return []
-            self._models = [dict(model) for model in models]
-            self._models_account_generation = account_generation
-            return [dict(model) for model in self._models]
+            previous = self._models
+        with self._model_refresh_lock:
+            with self._lock:
+                generation = getattr(self.client, "account_generation", 0)
+                if (self._models and generation == self._models_account_generation
+                        and (not force or previous is not self._models)):
+                    return deepcopy(self._models)
+            models = self.client.list_models()
+            with self._lock:
+                if generation != getattr(self.client, "account_generation", 0):
+                    self._models.clear()
+                    return []
+                self._models = deepcopy(models)
+                self._models_account_generation = generation
+                return models
 
     def cached_models(self) -> list[dict]:
         with self._lock:
             if self._models_account_generation != getattr(self.client, "account_generation", 0):
                 self._models.clear()
-            return [dict(model) for model in self._models]
+            return deepcopy(self._models)
 
     def selected_model(self, models: list[dict] | None = None) -> str | None:
         models = models if models is not None else self.list_models()

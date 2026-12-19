@@ -13,7 +13,6 @@ second execution launcher here.
 
 from __future__ import annotations
 
-from typing import Any
 
 
 def execution_prompt(language: str = "en") -> str:
@@ -22,16 +21,8 @@ def execution_prompt(language: str = "en") -> str:
     del language
     return (
         "## Unified Chat execution\n"
-        "Use this Chat as the single execution surface. Answer informational "
-        "questions directly. For requests requiring tools, computer actions, or "
-        "multiple dependent actions, execute the next safe action with the "
-        "available tools, observe its result, and then choose the next action. "
-        "Keep the SAME objective until it is actually complete and verified, "
-        "however many provider/tool rounds that requires. Do not generate a "
-        "mandatory task list and do not launch a second execution mode. "
-        "Future or recurring requests still use only the Scheduled Tasks tools. "
-        "If the essential objective is missing, ask one clarifying question. "
-        "Never reveal private reasoning."
+        "Answer directly when possible. For actions, use tool results to decide the next step "
+        "until the objective is complete or blocked. Use Scheduled Tasks for future or recurring work.\n"
     )
 
 

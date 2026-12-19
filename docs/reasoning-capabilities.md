@@ -13,16 +13,26 @@ are maintained in [AGENTS.md](../AGENTS.md) and the
 - `build_reasoning_request(provider, model, settings)` resolves the saved choice
   and outgoing provider fields.
 
-`auto` leaves the reasoning parameter unspecified so the provider chooses its
-default. The other UI IDs are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`,
-`max` and `ultra`; each is offered only when supported by that exact model.
-ChatGPT Account rechecks an unsupported explicit choice against `model/list`
-and returns an error if support cannot be verified or the choice remains
-incompatible. DeepSeek rejects unsupported modes. Other API adapters can fall
-back to `auto` for a legacy incompatible saved choice, with
-`mapping_state=rejected`; the stored choice is migrated to the default when
-the resolver owns the saved settings. This compatibility path is distinct
-from validating a new explicit command selection.
+`auto` uses the provider default. On sticky ChatGPT Account threads OSIA
+explicitly restores the advertised default when leaving Persistent. Each
+other option is offered only for the exact provider and model that supports
+it. Reading the catalogue never changes the user's saved choice. An unknown
+or incompatible request cannot add a mode to the catalogue.
+
+## Local settings
+
+- [Ollama thinking metadata](https://docs.ollama.com/capabilities/thinking)
+  supplies exact named values. For a boolean switch, the [compatible Chat
+  endpoint](https://docs.ollama.com/api/openai-compatibility) maps `none` to
+  disabled thinking and a recognized effort to enabled thinking. The existing
+  reasoning menu offers the supported On and Off choices.
+- [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
+  supplies distinct accepted and rejected template efforts in `/props`.
+  OSIA only uses the reported levels for the matching loaded alias.
+- The PC and phone use separate preference keys for `ollama:<id>`,
+  `lmstudio:<id>`, `openrouter:<id>` and `chatgpt_account:<id>`. An identically
+  named OpenAI model keeps its original bare key. When metadata is absent,
+  the local runtime retains its own default.
 
 ## Shared metadata
 

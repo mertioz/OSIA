@@ -442,7 +442,9 @@ def test_successful_mapped_side_effect_keeps_provider_and_retries_response():
         )
 
     assert calls == [{"path": r"C:\synthetic\once.txt", "content": "one"}]
-    assert switches == [("chatgpt_account", "account-model")]
+    # The admitted route already owns this turn, even after a transport error.
+    assert switches == []
+    assert (agent.provider, agent.model) == ("chatgpt_account", "account-model")
     assert len(client.completions.calls) == 3
     assert result == "The file was written."
     assert any("write verified" in str(message["content"])

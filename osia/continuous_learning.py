@@ -66,7 +66,8 @@ _PROTECTED_FAILURE_PREFIXES = (
     "permission_", "policy_", "safety_", "confirmation_",
     "authorization_", "access_denied", "user_denied", "command_blocked",
 )
-_ATTEMPT_SCAN_CACHE: dict[str, float] = {}
+# Per pair of canonical stores. Never retain arguments, observations or results.
+_ATTEMPT_SCAN_CACHE: dict[tuple[Path, Path], dict[str, tuple[int, ...]]] = {}
 _ATTEMPT_SCAN_CACHE_LOCK = threading.Lock()
 
 
@@ -724,22 +725,23 @@ class LearningStore:
     def context_for_request(
         self, user_text: str, *, now: float | None = None,
     ) -> str:
-        snapshot = self.snapshot()
-        if not snapshot["enabled"]:
-            return ""
         family = _request_operation_family(user_text)
         if family == "other":
             return ""
-        patterns = _patterns(snapshot["observations"], now=now)
+        snapshot = self.snapshot()
+        if not snapshot["enabled"]:
+            return ""
+        # Operation family and platform are already part of each pattern's
+        # identity. Exclude unrelated groups before aggregation, not after.
+        patterns = _patterns((
+            row for row in snapshot["observations"]
+            if row["operation_family"] == family and row["scope"].get("platform") == sys.platform
+        ), now=now)
         domains = _request_domains(user_text)
         candidates = []
         ignored = set(snapshot["ignored_patterns"])
         for pattern in patterns:
             if pattern["pattern_id"] in ignored:
-                continue
-            if pattern["operation_family"] != family:
-                continue
-            if pattern["scope"].get("platform") != sys.platform:
                 continue
             has_exact_scope = False
             app = pattern["scope"].get("application")
@@ -1005,11 +1007,8 @@ class LearningEngine:
     def __init__(self, learning_store: LearningStore | None = None, attempt_store=None):
         self.learning_store = learning_store or LearningStore()
         self.attempt_store = attempt_store
-        self._last_scan_time = 0.0
 
     def ingest_terminal_attempts(self) -> int:
-        if not self.learning_store.snapshot()["enabled"]:
-            return 0
         store = self.attempt_store
         if store is None:
             from osia.tool_attempts import get_tool_attempt_store
@@ -1018,44 +1017,44 @@ class LearningEngine:
         directory = getattr(store, "attempts_dir", None)
         if directory is None or not Path(directory).exists():
             return 0
-        directory = Path(directory)
-        try:
-            cache_key = str(directory.resolve())
-        except OSError:
-            cache_key = str(directory.absolute())
+        key = (Path(directory).resolve(), self.learning_store.path.resolve())
         with _ATTEMPT_SCAN_CACHE_LOCK:
-            cached_scan_time = _ATTEMPT_SCAN_CACHE.get(cache_key, 0.0)
-        last_scan_time = max(self._last_scan_time, cached_scan_time)
+            previous = _ATTEMPT_SCAN_CACHE.get(key, {})
+        # A time window rereads every recent attempt and misses replaced files
+        # with older timestamps. Compare the actual file revision instead.
+        current = {}
+        with os.scandir(directory) as files:
+            for entry in files:
+                if not entry.name.startswith("attempt_") or not entry.name.endswith(".json"):
+                    continue
+                attempt_id = entry.name[:-5]
+                if not _SAFE_TOKEN.fullmatch(attempt_id):
+                    continue
+                try:
+                    stat = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                current[attempt_id] = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        if current == previous or not self.learning_store.snapshot()["enabled"]:
+            return 0
         observations = []
-        for path in directory.glob("attempt_*.json"):
-            try:
-                modified_at = path.stat().st_mtime
-            except OSError:
-                continue
-            if (
-                last_scan_time > 0
-                and modified_at < last_scan_time - 300
-            ):
-                continue
-            attempt_id = path.stem
-            if not _SAFE_TOKEN.fullmatch(attempt_id):
+        for attempt_id, stamp in list(current.items()):
+            if previous.get(attempt_id) == stamp:
                 continue
             try:
                 record = store.get_attempt(attempt_id)
+                observation = observation_from_tool_attempt(record or {})
             except Exception:
-                # A corrupt attempt remains a canonical execution-store issue;
-                # learning skips it and never affects the active Chat turn.
+                # A failed read is retried on the next scan.
+                del current[attempt_id]
                 continue
-            observation = observation_from_tool_attempt(record or {})
             if observation is not None:
                 observations.append(observation)
         added = self.learning_store.add_observations(observations)
-        self._last_scan_time = time.time()
         with _ATTEMPT_SCAN_CACHE_LOCK:
-            _ATTEMPT_SCAN_CACHE[cache_key] = max(
-                _ATTEMPT_SCAN_CACHE.get(cache_key, 0.0),
-                self._last_scan_time,
-            )
+            if len(_ATTEMPT_SCAN_CACHE) >= 8 and key not in _ATTEMPT_SCAN_CACHE:
+                _ATTEMPT_SCAN_CACHE.pop(next(iter(_ATTEMPT_SCAN_CACHE)))
+            _ATTEMPT_SCAN_CACHE[key] = current
         return added
 
     def context_for_request(self, user_text: str) -> str:

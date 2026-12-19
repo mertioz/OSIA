@@ -183,12 +183,7 @@ _ACTIVE_TOOL_SURFACE: ContextVar[str] = ContextVar(
 
 @contextmanager
 def effective_tool_surface_scope(surface: str):
-    """Select the engine surface for one execution turn.
-
-    WOR-300: the surface gates DISPATCH eligibility
-    (``tool_is_eligible_in_current_surface``); it never reduces the
-    model-visible inventory.
-    """
+    """Record the temporal trigger without changing the Chat tool inventory."""
 
     normalized = str(surface or "")
     # WOR-303: one canonical Chat execution surface (the empty token, with
@@ -1001,8 +996,9 @@ def _build_static_specs() -> tuple[ToolSpec, ...]:
                       required=("path", "start_line", "end_line", "new_content")),
               PL, C, NC, progress=effect, real=local_real, verified=True,
               observability=ObservabilityPolicy.PRIVATE_METADATA_ONLY),
-        _spec("get_system_info", "Read bounded host resource information", _object(), R, I, NC,
-              progress=state, real=read_real),
+        _spec("get_system_info", "Read host resources or just the requested project or desktop path",
+              _object({"path": _string(enum=("project", "desktop"), maximum=7)}), R, I, NC,
+              progress=state, real=read_real, observability=ObservabilityPolicy.PRIVATE_METADATA_ONLY),
         _spec("list_running_processes", "List bounded running-process metadata",
               _object({"limit": _integer(1, 200)}), R, I, NC, progress=state, real=read_real),
         _spec("kill_process", "Terminate one matching local process",
@@ -1595,12 +1591,6 @@ def _build_static_specs() -> tuple[ToolSpec, ...]:
         "computer_click",
         "computer_double_click", "computer_type", "computer_keypress",
         "computer_scroll", "computer_actions",
-    }
-    legacy_browser_tools = {
-        "navigate", "click", "fill", "read_page", "get_current_url",
-        "scroll", "go_back", "go_forward", "open_new_tab",
-        "find_and_click", "wait_for_load", "get_page_text", "scroll_down",
-        "type_text", "press_key", "open_browser", "web_state",
     }
     normalized = []
     for spec in specs:
@@ -2640,14 +2630,7 @@ def bounded_model_result(result: Any, *, limit: int = 64_000) -> Any:
 
 
 def static_tool_inventory_specs() -> tuple[ToolSpec, ...]:
-    """Return the complete runtime-available static inventory.
-
-    WOR-300: the model-visible inventory is composed from genuine runtime
-    availability alone and never depends on the request, the execution
-    strategy, the semantic domain or the engine surface.  The engine surface
-    still gates dispatch through ``tool_is_eligible_in_current_surface``; an
-    internal engine restriction never reduces the visible inventory.
-    """
+    """Expose the complete runtime inventory independently of the request."""
 
     return tuple(
         _tool_spec_with_control_options(spec) for spec in get_static_registry().values()
@@ -3111,7 +3094,7 @@ __all__ = [
     "replace_static_tool_prompt_section", "safe_confirmation_summary",
     "shell_command_is_proven_read_only", "static_tool_inventory_specs",
     "static_tool_prompt_block",
-    "tool_is_eligible_in_current_surface", "tool_is_runtime_available",
+    "tool_is_runtime_available",
     "unregister_dynamic_tools", "validate_arguments", "validation_error_details",
     "validation_error_text", "computer_use_argument_shape",
     "tool_schema_fingerprint", "persisted_computer_use_argument_diagnostic",

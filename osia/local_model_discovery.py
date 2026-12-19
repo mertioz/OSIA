@@ -24,6 +24,15 @@ def _read_runtime(session, url: str, *, headers=None, model=None) -> dict | None
             # Ollama's read-only show endpoint takes a POST. Never send a prompt.
             response = session.post(url, json={"model": model}, timeout=timeout, allow_redirects=False)
         if response.status_code != 200:
+            if headers and url.endswith("/models") and not url.endswith("/api/v1/models"):
+                # Only the OpenAI-compatible listing determines callability.
+                # Failure of the optional metadata probe cannot reject a key.
+                from osia.models import ModelDiscoveryError
+                from osia.utils.key_chain import is_technical_error
+
+                failure = ModelDiscoveryError(response.status_code)
+                if is_technical_error(failure):
+                    raise failure
             return None
         payload = response.json()
     except (requests.ConnectionError, requests.Timeout):
@@ -42,6 +51,15 @@ def _positive(value):
     return value if type(value) is int and value > 0 else None
 
 
+def _effort_levels(values, rejected=()) -> list[str]:
+    """Only public, distinct Chat effort values, in the runtime's order."""
+    if not isinstance(values, list) or not isinstance(rejected, (list, tuple)):
+        return []
+    return list(dict.fromkeys(level for level in values if isinstance(level, str)
+                              and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", level)
+                              and level not in rejected and level not in {"auto", "default", "persistent"}))
+
+
 def _compatible_metadata(row, props=None) -> dict | None:
     """Keep only explicit chat, image, tool and *runtime* context facts."""
     meta = row.get("meta")
@@ -58,12 +76,17 @@ def _compatible_metadata(row, props=None) -> dict | None:
         result["vision"] = "image" in inputs
     context = _positive(meta.get("n_ctx")) or _positive(row.get("context_length"))
     if props and props.get("model_alias") == row.get("id"):
+        result.update(loaded=True, runtime="llamacpp")
         settings = props.get("default_generation_settings")
         if isinstance(settings, dict):
             context = _positive(settings.get("n_ctx")) or context
         caps = props.get("chat_template_caps")
         if isinstance(caps, dict) and type(caps.get("supports_tools")) is bool:
             result["tool_calls"] = caps["supports_tools"] and caps.get("supports_tool_calls") is not False
+        if isinstance(caps, dict) and caps.get("supports_reasoning_effort") is True:
+            levels = _effort_levels(caps.get("reasoning_effort_levels"), caps.get("reasoning_effort_rejected", ()))
+            if levels:
+                result["supportedReasoningEfforts"] = levels
         modalities = props.get("modalities")
         if isinstance(modalities, dict) and type(modalities.get("vision")) is bool:
             result["vision"] = modalities["vision"]
@@ -194,6 +217,21 @@ def _ollama_metadata(row: dict) -> dict | None:
         if "completion" not in caps:
             return None
         facts.update(vision="vision" in caps, tool_calls="tools" in caps)
+    thinking = row.get("thinking")
+    if isinstance(thinking, dict) and isinstance(thinking.get("values"), list):
+        values = thinking["values"]
+        levels = _effort_levels(values)
+        if any(value is True for value in values) and not levels:
+            levels = ["on"]
+            facts["boolean_thinking"] = True
+        if levels and any(value is False for value in values) and "none" not in levels:
+            levels.insert(0, "none")
+        if levels:
+            facts["supportedReasoningEfforts"] = levels
+            default = thinking.get("default")
+            default = "none" if default is False else "on" if default is True else default
+            if default in levels:
+                facts["defaultReasoningEffort"] = default
     parameters = row.get("parameters")
     if isinstance(parameters, str):
         context = re.search(r"(?m)^[ \t]*num_ctx[ \t]+([1-9][0-9]{0,8})[ \t]*$", parameters)
@@ -252,15 +290,15 @@ def _ollama_inventory(session, root, rows):
             except (requests.RequestException, ValueError):
                 pass  # A failed optional lookup must not hide a listed model.
         active = running.get(mid, {})
-        if digest and active.get("digest", digest) == digest and _positive(active.get("context_length")):
-            facts["context_window"] = active["context_length"]
+        if digest and active and active.get("digest", digest) == digest:
+            facts["loaded"] = True
+            if _positive(active.get("context_length")):
+                facts["context_window"] = active["context_length"]
         if "max_context_length" in facts:
-            maximum = facts.pop("max_context_length")
-            # The server may load with a much smaller window than its training limit.
-            fallback = os.environ.get("OLLAMA_CONTEXT_LENGTH", "") if _is_loopback(root) else ""
-            fallback = int(fallback) if re.fullmatch(r"[1-9][0-9]{0,8}", fallback) else 4096
-            facts["context_window"] = min(facts.get("context_window", fallback), maximum)
-        return _model("ollama", mid, available=True, **facts)
+            # Training capacity does not establish an active runtime window.
+            if "context_window" in facts:
+                facts["context_window"] = min(facts["context_window"], facts["max_context_length"])
+        return _model("ollama", mid, available=True, runtime="ollama", **facts)
 
     if len(tags) < 2:
         return list(filter(None, map(describe, tags)))
@@ -320,7 +358,7 @@ def _lmstudio_disk_models() -> tuple[dict[str, dict], dict[str, str]]:
 
 def _lmstudio_metadata(row: dict, instance=None) -> dict:
     caps = row.get("capabilities")
-    result = {}
+    result = {"runtime": "lmstudio"}
     if isinstance(caps, dict):
         if isinstance(caps.get("vision"), bool):
             result["vision"] = caps["vision"]
@@ -328,9 +366,12 @@ def _lmstudio_metadata(row: dict, instance=None) -> dict:
             result["tool_calls"] = caps["trained_for_tool_use"]
     config = instance.get("config") if isinstance(instance, dict) else None
     context = config.get("context_length") if isinstance(config, dict) else None
-    context = context or row.get("max_context_length")
-    if type(context) is int and context > 0:
-        result["context_window"] = context
+    if instance is not None:
+        result["loaded"] = True
+    if _positive(row.get("max_context_length")):
+        result["max_context_length"] = row["max_context_length"]
+    if _positive(context):
+        result["context_window"] = min(context, result.get("max_context_length", context))
     return result
 
 

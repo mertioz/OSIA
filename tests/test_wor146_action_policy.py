@@ -13,7 +13,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from osia import action_policy
 from osia.action_policy import (
     ActionClass,
     ActionOutcome,
@@ -202,7 +201,8 @@ def test_chatgpt_containment_allows_delegated_osia_actions():
         (_CONTAINMENT_INSTRUCTIONS + _DEVELOPER_INSTRUCTIONS).split()
     )
     assert "listed OSIA capabilities are both available" in combined
-    assert "ActionTruth, anti-replay" in combined
+    assert "ActionTruth" in combined
+    assert "anti-replay" not in combined
     assert "Use any applicable hosted or OSIA capability" in combined
     assert "report only observed outcomes" in combined
 

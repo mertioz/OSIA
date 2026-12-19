@@ -1,18 +1,17 @@
 """OpenRouter Chat Completions transport for OSIA's canonical tool loop."""
 
 from copy import deepcopy
-import json
 import re
 from types import SimpleNamespace
 
 from osia.deepseek import LEGACY_API_IDS
+from osia.native_tool_feedback import (
+    completion_input as _input_messages, completion_message as _assistant_message, completion_tools,
+)
 
 
 _MODEL_ID = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?")
-_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _CHAT_ENDPOINT = "/api/v1/chat/completions"
-_TOOL_REQUEST = "openrouter_tool_request"
-_TOOL_RESULT = "openrouter_tool_result"
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 
@@ -57,115 +56,6 @@ def model_capabilities(model: str, item: dict) -> dict | None:
             ]
             metadata["defaultReasoningEffort"] = reasoning.get("default_effort")
     return metadata
-
-
-def _native_tools() -> list[dict]:
-    from osia.tool_contracts import dynamic_tool_specs, effective_static_tool_specs
-
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": spec.name,
-                "description": spec.capability,
-                "parameters": spec.input_schema,
-            },
-        }
-        for spec in (*effective_static_tool_specs(), *dynamic_tool_specs())
-        if _TOOL_NAME.fullmatch(spec.name) and (not spec.providers or "openrouter" in spec.providers)
-    ]
-
-
-def _assistant_message(message, *, details=None, reasoning=None):
-    content = getattr(message, "content", None)
-    tool_calls = getattr(message, "tool_calls", None) or []
-    if not tool_calls:
-        return message
-
-    wire_calls, parsed, ids = [], [], set()
-    for call in tool_calls:
-        call_id = getattr(call, "id", None)
-        function = getattr(call, "function", None)
-        name = getattr(function, "name", None)
-        arguments = getattr(function, "arguments", None)
-        if (
-            not isinstance(call_id, str) or not call_id or call_id in ids
-            or not isinstance(name, str) or not name
-        ):
-            raise RuntimeError("OpenRouter returned an uncorrelated tool call")
-        try:
-            kwargs = json.loads(arguments)
-        except (TypeError, ValueError):
-            kwargs = None
-        if not isinstance(kwargs, dict) or "tool" in kwargs:
-            raise RuntimeError("OpenRouter returned invalid tool arguments")
-        ids.add(call_id)
-        wire_calls.append({
-            "type": "function", "id": call_id,
-            "function": {"name": name, "arguments": arguments},
-        })
-        parsed.append({"tool": name, **kwargs})
-
-    wire = {"role": "assistant", "content": content, "tool_calls": wire_calls}
-    if details:
-        wire["reasoning_details"] = details
-    elif reasoning:
-        wire["reasoning"] = reasoning
-    fallback = "\n".join(f"<tool_call>{json.dumps(call, ensure_ascii=False)}</tool_call>" for call in parsed)
-    return SimpleNamespace(
-        content=content, tool_calls=tool_calls, openrouter_calls=list(zip(wire_calls, parsed)),
-        native_content=[{"type": _TOOL_REQUEST, "message": wire, "fallback": fallback}],
-        route_bound_tool_content=True,
-    )
-
-
-def tool_feedback(message, canonical_calls, results, feedback):
-    from osia.native_tool_feedback import correlate_results
-
-    proposals = (expected for _, expected in message.openrouter_calls)
-    values, extra = correlate_results(proposals, canonical_calls, results)
-    return [
-        {"type": _TOOL_RESULT, "tool_call_id": wire["id"], "content": value}
-        for (wire, _), value in zip(message.openrouter_calls, values)
-    ] + extra
-
-
-def _parts(message: dict) -> list[dict]:
-    content = message.get("content")
-    return content if isinstance(content, list) else []
-
-
-def _input_messages(messages: list[dict]) -> list[dict]:
-    """Project complete native pairs. A suspended turn can use its text receipt."""
-    output = []
-    for index, message in enumerate(messages):
-        parts = _parts(message)
-        request = next((part for part in parts if part.get("type") == _TOOL_REQUEST), None)
-        if request and message["role"] == "assistant":
-            following = messages[index + 1] if index + 1 < len(messages) else {}
-            receipts = [part for part in _parts(following) if part.get("type") == _TOOL_RESULT]
-            wire = request["message"]
-            receipt_ids = [part["tool_call_id"] for part in receipts]
-            call_ids = [call["id"] for call in wire["tool_calls"]]
-            if following.get("role") == "user" and receipt_ids == call_ids:
-                output.append(wire)
-                output.extend({
-                    "role": "tool", "tool_call_id": part["tool_call_id"], "content": part["content"],
-                } for part in receipts)
-            else:
-                # Compaction or a durable suspend can remove the matching tool
-                # response. Keep the proposal as text and let the real receipt
-                # inform the next request rather than inventing a tool result.
-                output.append({"role": "assistant", "content": request["fallback"]})
-        elif parts:
-            # Other providers also use internal chunk types. Only the public
-            # text and actual image content belong in this transport.
-            content = [part for part in parts if part.get("type") in {"text", "image_url"}]
-            if content:
-                output.append({**message, "content": content})
-        else:
-            output.append(message)
-    return output
 
 
 class OpenRouterStream:
@@ -239,8 +129,8 @@ class OpenRouterClient:
         if not _concrete_model(model):
             raise ValueError("ERROR: Select an exact OpenRouter chat model.")
         metadata = model_metadata("openrouter", model) or {}
-        if metadata.get("tool_calls") is True:
-            kwargs["tools"] = _native_tools()
+        if metadata.get("tool_calls") is True and "tools" not in kwargs:
+            kwargs["tools"] = completion_tools("openrouter")
         if kwargs.get("tools") or kwargs.get("reasoning_effort"):
             kwargs["extra_body"] = {
                 **(kwargs.get("extra_body") or {}), "provider": {"require_parameters": True},

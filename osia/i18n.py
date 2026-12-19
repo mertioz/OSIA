@@ -3127,6 +3127,14 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "de": "Auto",
         "es": "Auto",
     },
+    "reasoning.on": {
+        "en": "On",
+        "fr": "Activé",
+        "zh": "开启",
+        "ja": "オン",
+        "de": "Ein",
+        "es": "Activado",
+    },
     "reasoning.off": {
         "en": "Off",
         "fr": "D\u00e9sactiv\u00e9",

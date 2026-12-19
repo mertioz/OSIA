@@ -8,6 +8,7 @@ the current revision and writers serialize the entire read/modify/write.
 from __future__ import annotations
 
 import copy
+from heapq import nlargest
 import json
 import math
 import os
@@ -568,11 +569,23 @@ class MemoryStore:
             self._check_revision(expected_updated_at, self._updated_at)
             self._commit({})
 
+    def recent_entries(self, limit: int) -> list[dict[str, Any]]:
+        """Copy only the active rows retained for a general recall request."""
+        with self._lock:
+            self._ensure_loaded()
+            now = datetime.now(timezone.utc)
+            recent = nlargest(
+                limit, (entry for entry in self._entries.values() if entry.active_at(now)),
+                key=lambda entry: (entry.last_used_at or "", entry.updated_at, entry.created_at),
+            )
+            return [entry.to_dict() for entry in recent]
+
     def search(
         self,
         query: str,
         limit: int = 10,
         *,
+        ignore_terms: frozenset[str] = frozenset(),
         types: set[str] | list[str] | tuple[str, ...] | None = None,
         categories: set[str] | list[str] | tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
@@ -581,7 +594,10 @@ class MemoryStore:
             limit = max(0, int(limit or 0))
             if limit == 0:
                 return []
-            tokens = tuple(dict.fromkeys(re.findall(r"\w+", _fold_search(_strip_text(query)))))
+            tokens = tuple(dict.fromkeys(
+                term for term in re.findall(r"\w+", _fold_search(_strip_text(query)))
+                if term not in ignore_terms
+            ))
             if not tokens:
                 if _strip_text(query):
                     return []
@@ -614,8 +630,8 @@ class MemoryStore:
                         score += 2
                 if score:
                     scored.append((score, entry.updated_at, entry))
-            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            return [entry.to_dict() for _, _, entry in scored[:limit]]
+            ranked = nlargest(limit, scored, key=lambda item: (item[0], item[1]))
+            return [entry.to_dict() for _, _, entry in ranked]
 
     def mark_used(self, entry_id: str) -> bool:
         with self.transaction():

@@ -1096,16 +1096,13 @@ class AppServerClient:
             "--disable", "plugins",
             "--disable", "standalone_web_search",
             "--disable", "in_app_browser",
-            "--config", 'web_search="disabled"',
-            "--config", "tools.web_search=false",
         ))
         # The legacy 0.144 runtime predates this gate and rejects unknown
         # feature names before JSONL initialization.
         version = _version_tuple(self._runtime_version_override or _probe_executable(executable) or "")
-        if version in _ADDITIONAL_SUPPORTED_RUNTIME_VERSIONS or (
-            version is not None and version >= CURRENT_RUNTIME_VERSION
-        ):
+        if version is None or not SUPPORTED_MIN_VERSION <= version < SUPPORTED_MAX_VERSION:
             command.extend(("--disable", "in_app_local_automation"))
+        command.extend(("--config", 'web_search="disabled"', "--config", "tools.web_search=false"))
         if self._disable_code_mode_host:
             # Keep ordinary code-mode-only account turns unchanged.  This
             # alternate client is selected only for a turn whose exact
@@ -4608,6 +4605,10 @@ class AppServerClient:
             self._login_events.clear()
 
     def model_context_capacity(self, model: str) -> dict | None:
+        capacity = self._model_context_capacities().get(model)
+        return dict(capacity) if capacity else None
+
+    def _model_context_capacities(self) -> dict:
         """Read Codex's own per-model limits without starting it or importing user config.
 
         model/list omits context sizes. The isolated runtime's catalog retains
@@ -4617,7 +4618,7 @@ class AppServerClient:
         path = self.home_dir / "models_cache.json"
         try:
             if path.resolve().parent != self.home_dir.resolve():
-                return None
+                return {}
             stat = path.stat()
             stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
             version = self._resolved_runtime[1] if self._resolved_runtime else None
@@ -4626,12 +4627,12 @@ class AppServerClient:
                 cached = self._model_context_cache
             if cached is None or cached[0] != key:
                 if stat.st_size > 32 * 1024 * 1024:
-                    return None
+                    return {}
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
-                    return None
+                    return {}
                 if version and _version_tuple(str(data.get("client_version") or "")) != _version_tuple(version):
-                    return None
+                    return {}
                 capacities = {}
                 for entry in data.get("models") or []:
                     if not isinstance(entry, dict):
@@ -4659,10 +4660,9 @@ class AppServerClient:
                 cached = (key, capacities)
                 with self._state_lock:
                     self._model_context_cache = cached
-            capacity = cached[1].get(model)
-            return dict(capacity) if capacity else None
+            return cached[1]
         except (OSError, ValueError, TypeError, RecursionError):
-            return None
+            return {}
 
     def _thread_context_config(self, model: str, *, persistent: bool) -> dict:
         config = {"compact_prompt": _COMPACT_PROMPT} if persistent else {}
@@ -4675,22 +4675,31 @@ class AppServerClient:
         return {"config": config} if config else {}
 
     def list_models(self) -> list[dict]:
+        """Publish only a complete model/list result from this account."""
         models: list[dict] = []
+        identities, cursors = set(), set()
         cursor = None
         while True:
             params = {"includeHidden": False, "limit": 100}
             if cursor:
                 params["cursor"] = cursor
             result = self._request("model/list", params)
-            for item in result.get("data") or []:
+            page = result.get("data") if isinstance(result, dict) else None
+            if not isinstance(page, list):
+                raise AppServerError("Invalid account model list.", category="provider_error")
+            for item in page:
                 if not isinstance(item, dict) or item.get("hidden"):
                     continue
-                model_id = str(item.get("id") or item.get("model") or "").strip()
-                modalities = item.get("inputModalities") or ["text"]
-                if not model_id or "text" not in modalities:
+                identity = item.get("id") or item.get("model")
+                model_id = identity.strip() if isinstance(identity, str) else ""
+                modalities = item.get("inputModalities", ["text"])
+                if (not model_id or model_id in identities or not model_id.isprintable()
+                        or not isinstance(modalities, list) or "text" not in modalities):
                     continue
+                identities.add(model_id)
                 efforts = []
-                for effort in item.get("supportedReasoningEfforts") or []:
+                supported = item.get("supportedReasoningEfforts")
+                for effort in supported if isinstance(supported, list) else ():
                     if isinstance(effort, dict) and effort.get("reasoningEffort"):
                         efforts.append(
                             {
@@ -4706,12 +4715,19 @@ class AppServerClient:
                         "isDefault": bool(item.get("isDefault")),
                         "defaultReasoningEffort": str(item.get("defaultReasoningEffort") or ""),
                         "supportedReasoningEfforts": efforts,
-                        "inputModalities": list(modalities),
+                        "inputModalities": [m for m in modalities if m in ("text", "image", "audio")],
                     }
                 )
             cursor = result.get("nextCursor")
-            if not cursor:
+            if cursor is None or cursor == "":
+                capacities = self._model_context_capacities()
+                for row in models:
+                    if row["id"] in capacities:
+                        row["context_window"] = capacities[row["id"]]["maximum"]
                 return models
+            if not isinstance(cursor, str) or not page or cursor in cursors:
+                raise AppServerError("Invalid account model pagination.", category="provider_error")
+            cursors.add(cursor)
 
     def get_rate_limits(self) -> dict:
         with self._rate_limits_refresh_lock:

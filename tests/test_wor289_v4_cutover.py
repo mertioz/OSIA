@@ -120,7 +120,9 @@ def test_residual_v3_call_is_typed_and_same_model_continues(monkeypatch):
 
     result = osia.run("Use the controlled visual desktop path.")
 
-    assert "unfinished" in result
+    # A dormant mechanism returns a factual rejection to the same model.
+    # It does not replace the model's truthful final with an engine verdict.
+    assert result == "The controlled request was not executed."
     assert dispatched == []
     assert len(completions.calls) >= 2
     assert any(

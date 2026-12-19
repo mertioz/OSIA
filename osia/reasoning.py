@@ -13,7 +13,7 @@ from osia.config import (
     normalize_reasoning_settings,
     set_reasoning_settings,
 )
-from osia.models import provider_for_model
+from osia.models import LOCAL_PROVIDERS, provider_for_model
 
 
 _LOG = logging.getLogger(__name__)
@@ -385,11 +385,14 @@ def _account_capability(model_id: str) -> dict | None:
         )
     except Exception:
         entry = None
-    if not entry:
-        return None
+    return _account_options(model_id, entry) if entry else None
 
+
+def _account_options(model_id, entry):
     options = [_AUTO_OPTION]
     for effort in entry.get("supportedReasoningEfforts") or []:
+        if not isinstance(effort, dict):
+            continue
         provider_effort = str(effort.get("id") or "").strip().lower()
         effort_id = normalize_level(provider_effort)
         if effort_id == "auto" or (effort_id == "persistent" and model_id != PERSISTENT_MODEL):
@@ -414,46 +417,51 @@ def _account_capability(model_id: str) -> dict | None:
     }
 
 
-def get_reasoning_capability(provider, model) -> dict | None:
+def get_reasoning_capability(provider, model, *, metadata=None) -> dict | None:
     """Return one exact-pair capability, copied for safe caller mutation."""
     provider_id = _provider_id(provider, model)
     model_id = _model_id(model)
     if not provider_id or not model_id:
         return None
     if provider_id == "chatgpt_account":
-        capability = _account_capability(model_id)
+        if (isinstance(metadata, dict) and metadata.get("id") == model_id
+                and isinstance(metadata.get("supportedReasoningEfforts"), list)):
+            capability = _account_options(model_id, metadata)
+        else:
+            capability = _account_capability(model_id)
     else:
         capability = MODEL_REASONING_CAPABILITIES.get((provider_id, model_id))
-        if capability is None and provider_id == "openai":
+        if metadata is None and provider_id in {"openai", "xai", "openrouter", "anthropic", *LOCAL_PROVIDERS}:
             from osia.models import model_metadata
             metadata = model_metadata(provider_id, model_id) or {}
+        if capability is None and provider_id == "openai":
             capability = MODEL_REASONING_CAPABILITIES.get(
                 (provider_id, metadata.get("reasoning_model_id")))
-        if provider_id == "xai":
-            from osia.models import model_metadata
-            metadata = model_metadata(provider_id, model_id) or {}
-            efforts = metadata.get("supportedReasoningEfforts")
-            if isinstance(efforts, list) and efforts:
-                options = [_AUTO_OPTION, *[_option("off" if level == "none" else level,
-                    "Off" if level == "none" else level.title(), {"reasoning_effort": level}) for level in efforts]]
-                capability = {"options": options, "evidence": "xai:language-models.capabilities"}
-        if provider_id == "openrouter":
-            from osia.models import model_metadata
-            metadata = model_metadata(provider_id, model_id) or {}
-            efforts = metadata.get("supportedReasoningEfforts") or []
-            if efforts:
-                options = [_AUTO_OPTION, *[_option(
-                    "off" if effort == "none" else effort,
-                    "Off" if effort == "none" else effort.title(),
-                    {"reasoning_effort": effort},
-                ) for effort in efforts]]
+        if provider_id in {"xai", "openrouter", *LOCAL_PROVIDERS}:
+            evidence = {
+                "xai": "xai:language-models.capabilities",
+                "openrouter": "openrouter:models.reasoning",
+            }.get(provider_id, "local:runtime")
+            options = [_AUTO_OPTION]
+            seen = {"auto", "persistent"}
+            for effort in metadata.get("supportedReasoningEfforts") or ():
+                level = normalize_level(effort)
+                if level in seen:
+                    continue
+                seen.add(level)
+                # Ollama boolean-only thinking maps a recognized compatibility
+                # effort to true and 'none' to false. Never invent named levels.
+                wire = "medium" if effort == "on" and metadata.get("boolean_thinking") else effort
+                label_key = None if level in {
+                    "off", "on", "minimal", "low", "medium", "high", "xhigh", "max",
+                } else ""
+                options.append(_option(level, level.title(), {"reasoning_effort": wire}, label_key=label_key))
+            if len(options) > 1:
                 capability = {
-                    "options": options, "evidence": "openrouter:models.reasoning",
+                    "options": options, "evidence": evidence,
                     "provider_default": normalize_level(metadata.get("defaultReasoningEffort")),
                 }
         if provider_id == "anthropic":
-            from osia.models import model_metadata
-            metadata = model_metadata(provider_id, model_id) or {}
             if metadata.get("adaptive_thinking"):
                 options = [_AUTO_OPTION]
                 if metadata.get("thinking_disabled"):
@@ -465,16 +473,16 @@ def get_reasoning_capability(provider, model) -> dict | None:
     return copy.deepcopy(capability) if capability else None
 
 
-def get_reasoning_options(provider, model) -> list[dict]:
-    """Return only options with an exact provider/model mapping."""
-    capability = get_reasoning_capability(provider, model)
+def get_reasoning_options(provider, model, *, metadata=None) -> list[dict]:
+    """Use the exact inventory row when projecting a catalogue snapshot."""
+    capability = get_reasoning_capability(provider, model, metadata=metadata)
     return list(capability.get("options") or []) if capability else []
 
 
 def model_reasoning_settings_key(provider_id: str, model_id: str) -> str:
     return (
         f"{provider_id}:{model_id}"
-        if provider_id in {"chatgpt_account", "openrouter"} and model_id
+        if provider_id in {"chatgpt_account", "openrouter", *LOCAL_PROVIDERS} and model_id
         else model_id
     )
 
@@ -539,7 +547,7 @@ def _resolve_selection(provider, model, settings=None) -> dict:
             )
     accepted = requested == "auto" or requested in option_ids
     effective = requested if accepted else "auto"
-    if not accepted and settings is None and provider_id != "deepseek":
+    if not accepted and settings is None and provider_id not in {"deepseek", *LOCAL_PROVIDERS}:
         try:
             _migrate_invalid_to_default(cfg, provider_id, model_id)
         except Exception:
@@ -560,8 +568,14 @@ def _resolve_selection(provider, model, settings=None) -> dict:
     }
 
 
-def resolve_reasoning_option_id(provider, model, settings=None) -> str:
-    """Resolve one exact option; persist invalid saved values as ``auto``."""
+def resolve_reasoning_option_id(provider, model, settings=None, *, catalogue_options=None) -> str:
+    """Project a read-only inventory snapshot or validate the actual turn."""
+    if catalogue_options is not None:
+        if not catalogue_options:
+            return "auto"
+        cfg = _reasoning_settings() if settings is None else settings
+        requested, _ = _requested_level(provider, model, cfg)
+        return requested if requested in _known_option_ids(catalogue_options) else "auto"
     return str(_resolve_selection(provider, model, settings).get("effective") or "auto")
 
 

@@ -295,7 +295,7 @@ class ResponsesClient:
                 **({"timeout": timeout} if timeout is not None else {}), **kwargs)
         native_stream = stream and metadata.get("streaming", True)
         body = {"model": model, "input": input_items(messages), "stream": native_stream,
-                "store": False, "tools": native_tools(),
+                "store": False, "tools": kwargs.pop("tools", None) or native_tools(),
                 "include": ["reasoning.encrypted_content"]}
         if self.provider == "openai" and model == PERSISTENT_MODEL:
             if "context_management" not in self._unsupported_options:

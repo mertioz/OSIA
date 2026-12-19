@@ -4,7 +4,6 @@
 PC-owned cloud discovery, documented capability fallbacks and local models.
 """
 
-import re
 import copy
 import math
 import threading
@@ -206,7 +205,7 @@ def model_has_vision(provider: str | None, model_id: str) -> bool:
 _LOCAL_CACHE: list | None = None
 _LOCAL_CACHE_AT: float = 0.0
 _LOCAL_TTL = 30.0  # seconds
-_LOCAL_CACHE_LOCK = threading.Lock()
+_LOCAL_CACHE_LOCK = threading.Condition()
 _LOCAL_CACHE_EPOCH = 0
 _LOCAL_REFRESH_IN_FLIGHT = False
 _LOCAL_REFRESH_PENDING = False
@@ -235,9 +234,14 @@ def _query_lmstudio_models() -> list:
     from osia.local_model_discovery import query_lmstudio_models
     from osia.utils.key_chain import iter_keys
 
-    key = next(iter(iter_keys("lmstudio")), None)
-    headers = {"Authorization": f"Bearer {key}"} if key else None
-    return query_lmstudio_models(endpoint_for_provider("lmstudio"), headers)
+    url = endpoint_for_provider("lmstudio")
+    for key in iter_keys("lmstudio") or [None]:
+        try:
+            headers = {"Authorization": f"Bearer {key}"} if key else None
+            return query_lmstudio_models(url, headers)
+        except ModelDiscoveryError:
+            continue
+    return []
 
 
 def _query_local_models() -> list:
@@ -280,6 +284,7 @@ def _finish_local_refresh(out: list, epoch: int) -> None:
         else:
             _LOCAL_REFRESH_PENDING = True
         _LOCAL_REFRESH_IN_FLIGHT = False
+        _LOCAL_CACHE_LOCK.notify_all()
         if _LOCAL_REFRESH_PENDING:
             _LOCAL_REFRESH_PENDING = False
             follow_up = True
@@ -313,7 +318,7 @@ def refresh_local_models_async(callback=None, *, force: bool = False):
         epoch = _LOCAL_CACHE_EPOCH
 
     def worker():
-        _finish_local_refresh(_query_local_models(), epoch)
+        _run_local_refresh(epoch)
 
     thread = threading.Thread(
         target=worker, name="osia-local-models", daemon=True
@@ -322,20 +327,25 @@ def refresh_local_models_async(callback=None, *, force: bool = False):
     return thread
 
 
-def get_local_models() -> list:
-    """List models from local runtimes (cached for ``_LOCAL_TTL`` seconds).
+def _run_local_refresh(epoch: int) -> None:
+    try:
+        result = _query_local_models()
+    except Exception:
+        result = []
+    _finish_local_refresh(result, epoch)
 
-    Returns a fresh copy each call so callers may mutate the result without
-    corrupting the cache.
-    """
+
+def get_local_models() -> list:
+    """Share one in-flight probe across workers. UI readers use cached_local_models."""
     global _LOCAL_REFRESH_IN_FLIGHT
     with _LOCAL_CACHE_LOCK:
+        if _LOCAL_REFRESH_IN_FLIGHT:
+            _LOCAL_CACHE_LOCK.wait_for(lambda: not _LOCAL_REFRESH_IN_FLIGHT, timeout=5.0)
         if _local_cache_fresh() or _LOCAL_REFRESH_IN_FLIGHT:
             return copy.deepcopy(_LOCAL_CACHE or [])
         _LOCAL_REFRESH_IN_FLIGHT = True
         epoch = _LOCAL_CACHE_EPOCH
-    out = _query_local_models()
-    _finish_local_refresh(out, epoch)
+    _run_local_refresh(epoch)
     return cached_local_models()
 
 
@@ -364,6 +374,7 @@ _DISCOVERY: dict[str, dict] = {}
 _DISCOVERY_INVALIDATED: set[str] = set()
 _DISCOVERY_EPOCH = 0
 _DISCOVERY_REQUEST = 0
+_DISCOVERY_WORKERS: dict[int, tuple[threading.Thread, list]] = {}
 _DISCOVERY_TTL = 900.0
 _LAST_DISCOVERY_START = None
 
@@ -406,13 +417,16 @@ def remote_refresh_due() -> bool:
 
 def model_metadata(provider, model_id):
     if provider in LOCAL_PROVIDERS:
-        return next((item for item in cached_local_models()
-                     if item["provider"] == provider and item["id"] == model_id), None)
+        with _LOCAL_CACHE_LOCK:
+            return next((copy.deepcopy(item) for item in _LOCAL_CACHE or ()
+                         if item["provider"] == provider and item["id"] == model_id), None)
     with _DISCOVERY_LOCK:
-        remote = _DISCOVERY.get(provider, {}).get("models", [])
-        entry = next((m for m in remote if m["id"] == model_id), None)
+        state = _DISCOVERY.get(provider, {})
+        index = state.get("by_id")
+        entry = (index.get(model_id) if index is not None else
+                 next((m for m in state.get("models", []) if m["id"] == model_id), None))
         if entry is not None:
-            return copy.deepcopy(entry)
+            return _listed_model(entry, state)
     return _documented_model_metadata(provider, model_id)
 
 
@@ -460,11 +474,13 @@ def _openrouter_price_metadata(raw):
 
 def _discovered_model(provider, item, *, public_contracts=None):
     mid = item.get("id") or item.get("name") or ""
-    if not isinstance(mid, str) or not mid or any(c.isspace() for c in mid):
+    if (not isinstance(mid, str) or not mid or len(mid) > 512
+            or any(c.isspace() or not c.isprintable() for c in mid)):
         return None
     if provider not in {"openai", "openrouter"}:
         mid = mid.removeprefix("models/")
-    if item.get("active") is False or item.get("archived") is True or item.get("lifecycle") == "retired":
+    if (not mid or item.get("active") is False or item.get("archived") is True
+            or item.get("lifecycle") in ("retired", "removed", "unavailable")):
         return None
     known = _documented_model_metadata(provider, mid) or {}
     caps = item.get("capabilities") or {}
@@ -480,7 +496,8 @@ def _discovered_model(provider, item, *, public_contracts=None):
     if provider == "mistral" and not _supported(caps.get("completion_chat")):
         return None
     if provider == "google":
-        if "generateContent" not in item.get("supportedGenerationMethods", []):
+        methods = item.get("supportedGenerationMethods")
+        if not isinstance(methods, list) or "generateContent" not in methods:
             return None
         if any(x in mid.lower() for x in ("embedding", "image", "tts", "live", "robotics")):
             return None
@@ -489,8 +506,12 @@ def _discovered_model(provider, item, *, public_contracts=None):
     # A /models identity alone does not establish API or tool compatibility.
     if provider == "openai":
         shutdown = item.get("shutdown_date")
-        if isinstance(shutdown, str) and shutdown and shutdown <= datetime.now(timezone.utc).date().isoformat():
-            return None
+        if isinstance(shutdown, str) and shutdown:
+            try:
+                if datetime.fromisoformat(shutdown[:10]).date() <= datetime.now(timezone.utc).date():
+                    return None
+            except ValueError:
+                return None
         known = known or (public_contracts or {}).get(mid)
         if not known:
             return None
@@ -504,31 +525,40 @@ def _discovered_model(provider, item, *, public_contracts=None):
         known = model_capabilities(mid, item)
         if known is None:
             return None
+    label = item.get("display_name") or item.get("displayName") or known.get("label") or mid
     result = {**known, "id": mid, "provider": provider,
-              "label": item.get("display_name") or item.get("displayName") or known.get("label") or mid,
+              "label": label if isinstance(label, str) and label.isprintable() else mid,
               "tier": known.get("tier", "mid"), "source": "provider_discovery",
-              "availability": "listed", "available": True, "streaming": known.get("streaming", True)}
+              "availability": "listed", "available": True}
     if provider == "openrouter":
         pricing = _openrouter_price_metadata(item.get("pricing"))
         if pricing is not None:
             result["pricing"] = pricing
     if provider == "mistral":
-        result.update(vision=_supported(caps.get("vision")), tool_calls=_supported(caps.get("function_calling")))
+        for key, field in (("vision", "vision"), ("function_calling", "tool_calls")):
+            if key in caps:
+                result[field] = _supported(caps[key])
     elif provider == "xai":
         result["api_protocol"] = known.get("api_protocol", "responses")
         if item.get("_language_model"):
-            modalities = item.get("input_modalities") or ["text"]
-            result.update(inputModalities=modalities, vision="image" in modalities)
+            modalities = item.get("input_modalities")
+            if isinstance(modalities, list):
+                if "text" not in modalities:
+                    return None
+                result.update(inputModalities=[v for v in ("text", "image", "audio") if v in modalities],
+                              vision="image" in modalities)
         efforts = caps.get("reasoning_effort")
         if isinstance(efforts, list):
             result["supportedReasoningEfforts"] = [level for level in efforts
-                if level in {"none", "low", "medium", "high", "xhigh", "max"}]
+                if level in ("none", "low", "medium", "high", "xhigh", "max")]
     elif provider == "anthropic" and caps:
         if "image_input" in caps:
             result["vision"] = _supported(caps["image_input"])
-        thinking = caps.get("thinking") or {}
-        effort = caps.get("effort") or {}
-        types = thinking.get("types") or {}
+        if "tool_use" in caps:
+            result["tool_calls"] = _supported(caps["tool_use"])
+        thinking = caps.get("thinking") if isinstance(caps.get("thinking"), dict) else {}
+        effort = caps.get("effort") if isinstance(caps.get("effort"), dict) else {}
+        types = thinking.get("types") if isinstance(thinking.get("types"), dict) else {}
         if _supported(thinking) and _supported(types.get("adaptive")):
             result["adaptive_thinking"] = True
             result["thinking_disabled"] = _supported(types.get("disabled"))
@@ -538,8 +568,10 @@ def _discovered_model(provider, item, *, public_contracts=None):
              or item.get("context_length"))
     if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
         result["context_window"] = limit
-    if item.get("lifecycle") in {"active", "deprecated"}:
+    if item.get("lifecycle") in ("active", "deprecated"):
         result["lifecycle"] = item["lifecycle"]
+    elif provider == "openai" and item.get("shutdown_date"):
+        result["lifecycle"] = "deprecated"
     return result
 
 
@@ -567,14 +599,18 @@ def _fetch_remote_models(provider, api_key, timeout):
             params = {"limit": 1000, **({"after_id": cursor} if cursor else {})}
         elif provider == "google":
             params = {"pageSize": 1000, **({"pageToken": cursor} if cursor else {})}
-        response = requests.get(cfg["models_endpoint"], headers=headers, timeout=timeout, **({"params": params} if params else {}))
+        options = {"params": params} if params else {}
+        if provider in {"anthropic", "google"}:
+            # Custom API-key headers must never be forwarded to another host.
+            options["allow_redirects"] = False
+        response = requests.get(cfg["models_endpoint"], headers=headers, timeout=timeout, **options)
         if response.status_code != 200:
             raise ModelDiscoveryError(response.status_code)
         data = response.json()
         if not isinstance(data, dict):
             raise ModelDiscoveryError()
-        page = data.get("models", []) if provider == "google" else data.get("data", [])
-        if not isinstance(page, list):
+        page = data.get("models" if provider == "google" else "data")
+        if not isinstance(page, list) or (page and not any(isinstance(row, dict) for row in page)):
             raise ModelDiscoveryError()
         items.extend(page)
         next_cursor = (data.get("last_id") if data.get("has_more") is True else None) if provider == "anthropic" else data.get("nextPageToken") if provider == "google" else None
@@ -639,14 +675,20 @@ def fetch_remote_models(provider: str, api_key: str, timeout: float = 5.0) -> li
 def _discover_provider(provider, chain, timeout):
     from osia.utils.key_chain import is_technical_error
 
+    keep_previous = True
     for key in chain:
         try:
             models = _fetch_remote_models(provider, key, timeout)
             return models, "ready" if models else "empty"
         except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
+                keep_previous = False
             if not is_technical_error(exc):
                 break
-    return [], "error"
+    # None means the listing could not be established. [] is authoritative
+    # for explicit denial and must not expose another account's old entries.
+    return None if keep_previous else [], "error"
 
 
 def discover_all_remote_models(api_keys: dict, timeout: float = 5.0) -> list:
@@ -678,15 +720,28 @@ def discover_all_remote_models(api_keys: dict, timeout: float = 5.0) -> list:
         if generation != (_DISCOVERY_EPOCH, _DISCOVERY_REQUEST):
             return []  # Credentials changed or a newer refresh superseded this one.
         for provider, (models, status) in results.items():
-            _DISCOVERY[provider] = {"models": copy.deepcopy(models), "status": status, "checked_at": time.time()}
+            previous = _DISCOVERY.get(provider, {})
+            snapshot = (previous.get("models", []) if models is None else copy.deepcopy(models))
+            _DISCOVERY[provider] = {
+                "models": snapshot, "status": status, "checked_at": time.time(),
+                "by_id": {row["id"]: row for row in snapshot},
+            }
             _DISCOVERY_INVALIDATED.discard(provider)
-            out.extend(models)
+            out.extend(models or ())
     return out
+
+
+def _listed_model(row, state):
+    fresh = (state.get("status") == "ready"
+             and time.time() - state.get("checked_at", 0) < _DISCOVERY_TTL)
+    return {**copy.deepcopy(row), "available": fresh, "availability": "listed" if fresh else "stale"}
 
 
 def _combined_models(local, remote_models=None):
     with _DISCOVERY_LOCK:
-        states = copy.deepcopy(_DISCOVERY)
+        # Whole snapshots are replaced atomically. Copy only published rows,
+        # never the look-up index or the unrelated private provider state.
+        states = dict(_DISCOVERY)
         invalidated = set(_DISCOVERY_INVALIDATED)
     provided = {}
     for item in remote_models or []:
@@ -695,9 +750,7 @@ def _combined_models(local, remote_models=None):
     for provider in API_PROVIDERS:
         state = states.get(provider)
         if state is not None:
-            fresh = time.time() - state["checked_at"] < _DISCOVERY_TTL
-            result.extend({**m, "available": fresh and state["status"] == "ready",
-                           "availability": "listed" if fresh else "stale"} for m in state["models"])
+            result.extend(_listed_model(m, state) for m in state["models"])
         elif provider in provided and provider not in invalidated:
             result.extend(provided[provider])
         else:
@@ -723,46 +776,40 @@ def get_all_models_cached(api_keys=None, remote_models=None):
 
 
 def discover_models_async(callback, api_keys: dict | None = None) -> threading.Thread:
-    """Run remote discovery in a daemon thread; invoke callback(remote_models)."""
+    """Share one refresh per configuration. Explicit credential sets stay separate."""
+    listeners = [callback]
+
     def _run():
         try:
-            # iter_keys reads current credentials after the generation is captured.
             remote = discover_all_remote_models(api_keys or {})
         except Exception:
             remote = []
-        try:
-            callback(remote)
-        except Exception:
-            pass
+        with _DISCOVERY_LOCK:
+            if api_keys is None:
+                _DISCOVERY_WORKERS.pop(epoch, None)
+                if epoch != _DISCOVERY_EPOCH:
+                    remote = []
+        for notify in listeners:
+            try:
+                notify(copy.deepcopy(remote) if len(listeners) > 1 else remote)
+            except Exception:
+                pass
 
-    t = threading.Thread(target=_run, daemon=True)
-    t.start()
-    return t
-
-
-# ── Smart routing ─────────────────────────────────────────────────────────
-
-COMPLEX_KEYWORDS = (
-    "code", "coding", "build", "create", "automate", "automation", "script",
-    "analyze", "analysis", "implement", "develop", "design", "refactor",
-    "debug", "program", "algorithm", "function",
-)
-
-
-def classify_complexity(prompt: str) -> str:
-    """Return 'complex' or 'simple' based on prompt length and keywords."""
-    if not prompt:
-        return "simple"
-    if len(prompt) > 200:
-        return "complex"
-    lower = prompt.lower()
-    for kw in COMPLEX_KEYWORDS:
-        if re.search(r"\b" + re.escape(kw) + r"\w*\b", lower):
-            return "complex"
-    return "simple"
+    with _DISCOVERY_LOCK:
+        epoch = _DISCOVERY_EPOCH
+        if api_keys is None and epoch in _DISCOVERY_WORKERS:
+            thread, waiting = _DISCOVERY_WORKERS[epoch]
+            waiting.append(callback)
+            return thread
+        thread = threading.Thread(target=_run, name="osia-provider-models", daemon=True)
+        if api_keys is None:
+            _DISCOVERY_WORKERS[epoch] = (thread, listeners)
+        thread.start()
+        return thread
 
 
-# Preference order for complex / simple tasks.
+# Historical preference lists retained for import compatibility. Chat binds
+# only through task_router.resolve_chat_route_binding before accepting a turn.
 COMPLEX_PREFERENCE = [
     ("claude-opus-4-8",     "anthropic"),
     ("gpt-5.5",             "openai"),
@@ -777,28 +824,67 @@ SIMPLE_API_FALLBACK = [
 ]
 
 
-def select_model(prompt: str, fallback_model: str = "llama3") -> str:
-    """Pick a model id based on prompt complexity + which API keys are set."""
-    from osia.config import load_api_keys
-    keys = load_api_keys()
-    complexity = classify_complexity(prompt)
+def local_endpoints_only(provider: str, settings: dict | None = None) -> bool:
+    """Check primary and backup destinations before including private PC defaults."""
+    from osia.config import get_setting
+    from osia.local_model_discovery import _is_loopback
 
-    if complexity == "complex":
-        for model_id, provider in COMPLEX_PREFERENCE:
-            if keys.get(provider):
-                return model_id
-        local = [model for model in get_ollama_models() if model.get("available", True)]
-        if local:
-            return local[0]["id"]
-    else:
-        local = [model for model in get_ollama_models() if model.get("available", True)]
-        if local:
-            return local[0]["id"]
-        for model_id, provider in SIMPLE_API_FALLBACK:
-            if keys.get(provider):
-                return model_id
+    endpoints = (settings.get("api_fallbacks") if settings is not None else get_setting("api_fallbacks", {})) or {}
+    entry = endpoints.get(provider) if isinstance(endpoints, dict) else None
+    if entry is None:
+        return True
+    if not isinstance(entry, dict):
+        return False
+    return all(not url or (isinstance(url, str) and _is_loopback(url))
+               for url in (entry.get("primary"), entry.get("fallback")))
 
-    return fallback_model
+
+def preferred_local_model(settings: dict, *, require_vision: bool = False,
+                          models: list | None = None) -> tuple[str, str] | None:
+    """Choose from observed local endpoints only, without persisting a preference.
+
+    A running model avoids a load or eviction. A real image requires advertised
+    vision. Neither prompt keywords nor a provider name establish a capability.
+    """
+    if settings.get("selected_model"):
+        return None
+    pinned = str(settings.get("selected_model_provider") or "").strip().lower()
+    allowed = {p for p in LOCAL_PROVIDERS if (not pinned or p == pinned) and local_endpoints_only(p, settings)}
+    candidates = []
+    for row in cached_local_models() if models is None else models:
+        provider, mid = row.get("provider"), row.get("id")
+        if (provider not in allowed or not isinstance(mid, str) or not mid
+                or row.get("available") is not True
+                or (provider == "ollama" and mid.endswith((":cloud", "-cloud")))
+                or (require_vision and row.get("vision") is not True)):
+            continue
+        capacity = row.get("context_window")
+        if type(capacity) is int and capacity < 2048:
+            continue
+        candidates.append((
+            row.get("loaded") is not True, row.get("tool_calls") is not True,
+            -capacity if type(capacity) is int else 0, LOCAL_PROVIDERS.index(provider), mid,
+        ))
+    if not candidates:
+        return None
+    *_, index, model_id = min(candidates)
+    return LOCAL_PROVIDERS[index], model_id
+
+
+def current_model_pair(settings: dict, *, fallback_model="", require_vision=False, models=None):
+    """Project the PC preference or a local default without persisting it."""
+    model = str(settings.get("selected_model") or "").strip()
+    provider = str(settings.get("selected_model_provider") or "").strip().lower()
+    if model:
+        return provider or provider_for_model_cached(model), model
+    preferred = preferred_local_model(settings, require_vision=require_vision, models=models)
+    if preferred:
+        return preferred
+    # Retain Ollama's legacy direct connection only on a local endpoint.
+    # A configured non-local URL must not silently inherit the default.
+    if fallback_model and provider in {"", "ollama"} and local_endpoints_only("ollama", settings):
+        return "ollama", str(fallback_model).strip()
+    return provider, ""
 
 
 # ── API endpoint fallback (Bloc 5) ─────────────────────────────────────────

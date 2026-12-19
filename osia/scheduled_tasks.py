@@ -1758,7 +1758,12 @@ def scheduled_model_selection(model: dict | None) -> tuple[str, str | None]:
         # A long-lived scheduler agent may still have the previous job pinned.
         from osia.agent import MODEL
 
-        return MODEL, "ollama"
+        from osia.models import current_model_pair, get_local_models
+
+        provider, selected = current_model_pair(settings, fallback_model=MODEL, models=get_local_models())
+        if not selected:
+            raise ValueError("No configured model or local default is available.")
+        return selected, provider
     return selected, settings.get("selected_model_provider") or None
 
 

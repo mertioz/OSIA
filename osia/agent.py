@@ -21,11 +21,12 @@ import platform
 import shutil
 import stat
 import fnmatch
+from functools import cached_property
 import signal
 import threading
 import time
 import tempfile
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime
 from pathlib import Path
 
@@ -34,6 +35,7 @@ from openai import OpenAI
 
 from osia import execution_strategy as _execution_strategy
 from osia import i18n
+from osia.utils.key_chain import is_technical_error, technical_error_reason
 from osia.turn_context import (
     TurnContext,
     ValidatedLiveAssistantChunk,
@@ -407,13 +409,14 @@ def _normal_visual_answer_output(value: object) -> bool:
 
 
 def get_desktop_path() -> str:
-    """Resolve the user's desktop directory for this machine.
+    """Resolve redirected Windows and XDG desktops, then legacy locations."""
+    from osia.pdf_renderer import PdfRenderError, resolve_destination
 
-    French Linux systems name it ``~/Bureau`` and English ones
-    ``~/Desktop``; check those in order and fall back to the home
-    directory if neither exists, so a resolved path never points at a
-    missing folder.
-    """
+    try:
+        _, desktop = resolve_destination("desktop")
+        return str(desktop)
+    except (PdfRenderError, OSError):
+        pass
     home = os.path.expanduser("~")
     for name in ("Bureau", "Desktop"):
         candidate = os.path.join(home, name)
@@ -446,12 +449,10 @@ def get_system_prompt(
     model: str = None,
     provider: str = None,
     turn_context: TurnContext | None = None,
+    *, native_catalogue: bool = False,
 ) -> str:
-    """Return the system prompt for the given language, with the active
-    model and provider injected at the start so the agent knows what it's
-    running on (and can answer if asked).
-    """
-    lang = normalize_locale(lang) or i18n.get_language()
+    """Build instructions for the exact route without steering response language."""
+    del lang
     # WOR-178: render provider-facing tool signatures from the same
     # authoritative registry used by dispatch validation.
     from osia.tool_contracts import (
@@ -471,10 +472,11 @@ def get_system_prompt(
 
         context_limit = resolve_context_limit(provider, model)
     compact_tools = context_limit is not None and context_limit <= 32_768
-    short_local = compact_tools and provider in LOCAL_PROVIDERS
-    native_catalogue = uses_responses(provider, model)
+    short_local = provider in LOCAL_PROVIDERS and context_limit is not None and context_limit < 131_072
+    native_catalogue = native_catalogue or uses_responses(provider, model)
+    connected = ()
     if native_catalogue:
-        # Responses sends the entire live registry as native functions.
+        # The provider sends the entire live registry as native functions.
         # Preserve the policy, personality, skills and textual call syntax,
         # without sending every schema again inside a system message.
         body = SYSTEM_PROMPT_CORE.replace(
@@ -485,26 +487,22 @@ def get_system_prompt(
         )
     elif short_local:
         from osia.local_model_prompt import local_system_prompt
+        from osia.tool_contracts import dynamic_tool_specs
 
-        body = local_system_prompt(context_limit, SYSTEM_PROMPT_CORE)
+        connected = dynamic_tool_specs()
+        body = local_system_prompt(context_limit, SYSTEM_PROMPT_CORE, connected=connected)
     else:
         body = replace_static_tool_prompt_section(SYSTEM_PROMPT_CORE, compact=compact_tools)
     if model and provider:
         body = f"OSIA model: {model} ({provider}).\n\n" + body
-    desktop = get_desktop_path()
-    if provider in LOCAL_PROVIDERS:
-        # Include redirected Windows desktops and Linux XDG locations. Forward
-        # slashes keep absolute paths valid in JSON produced by small models.
-        from osia.pdf_renderer import PdfRenderError, resolve_destination
+    from osia.models import local_endpoints_only
 
-        try:
-            _, desktop = resolve_destination("desktop")
-        except (PdfRenderError, OSError):
-            pass
+    if provider in LOCAL_PROVIDERS and local_endpoints_only(provider):
         body += (f"\n\n[PROJECT ROOT: {Path(_PROJECT_DIR).as_posix()}]"
-                 f"\n[DESKTOP PATH: {Path(desktop).as_posix()}]")
+                 f"\n[DESKTOP PATH: {Path(get_desktop_path()).as_posix()}]")
     else:
-        body += f"\n\n[PROJECT ROOT: {_PROJECT_DIR}]\n[DESKTOP PATH: {desktop}]"
+        body += ("\n\nIf needed, request the exact project or desktop path with "
+                 "get_system_info using the path argument 'project' or 'desktop'.")
     # User-owned personality and valid skills are reread for hot changes.
     try:
         from osia import personality
@@ -567,7 +565,7 @@ def get_system_prompt(
     # capability prose; the Settings UI remains the authoritative catalog.
     # WOR-300: this inventory is surface- and request-independent — an engine
     # restriction must never masquerade as a reduced model-visible tool list.
-    if not native_catalogue:
+    if not native_catalogue and not connected:
         body = _with_mcp_tool_block(body)
     return body
 
@@ -746,7 +744,7 @@ def strip_raw_tool_tags(text: str) -> str:
 
 
 def clean_response(text: str) -> str:
-    """Post-process agent response to remove tool mentions, markdown, and code.
+    """Prepare speech only. Never use this lossy rendering as the canonical reply.
 
     - Removes <tool_call> and <tool_result> blocks first
     - Removes <think>/<thinking> internal reasoning blocks
@@ -898,7 +896,7 @@ def _command_timeout_seconds(timeout=None) -> float:
         requested = float(timeout)
     except (TypeError, ValueError):
         raise ValueError("timeout must be a positive number of seconds")
-    if requested <= 0:
+    if not math.isfinite(requested) or requested <= 0:
         raise ValueError("timeout must be a positive number of seconds")
     return min(requested, float(DEFAULT_BASH_TIMEOUT_SECONDS))
 
@@ -1004,136 +1002,91 @@ def _authorized_shell_deletion(
 
 
 def tool_bash(command: str, timeout=None) -> str:
-    """Execute a bash command and return stdout + stderr (truncated).
+    """Execute a shell command using PowerShell on Windows."""
+    return _run_shell("bash", command, timeout)
 
-    On Windows the command is run in PowerShell (not bash/sh), so use
-    PowerShell syntax there.
 
-    Install/download/clone commands (``pip install``, ``npm install``,
-    ``apt``, ``dnf install``, ``wget``, ``curl -O``, ``git clone``) are
-    detected as long-running: they get a 300 s budget and the
-    result reports how long the command actually took, so a slow install is
-    waited out instead of failing blindly (WOR-31).
-    """
+def tool_run_command(command: str, timeout=None) -> str:
+    """Use the same execution path with this tool's own deletion plan."""
+    return _run_shell("run_command", command, timeout)
+
+
+def _run_shell(tool_name: str, command: str, timeout) -> str:
     from osia.tool_contracts import ProcessOutput
 
-    def completed(text, stdout, stderr, exit_code):
-        return ProcessOutput(text, command=command, cwd=_PROJECT_DIR,
-            stdout=stdout, stderr=stderr, exit_code=exit_code)
-
-    handled, deletion_result = _authorized_shell_deletion(
-        "bash", command, timeout,
-    )
+    handled, deletion_result = _authorized_shell_deletion(tool_name, command, timeout)
     if handled:
         return deletion_result
     try:
         timeout_s = _command_timeout_seconds(timeout)
-    except ValueError as e:
-        return f"ERROR: {e}"
+    except ValueError as exc:
+        return f"ERROR: {exc}"
 
-    if not _is_long_running_command(command):
-        # Fast path: short commands keep the simple, proven blocking run.
-        try:
-            if sys.platform == "win32":
-                result = _run_windows_powershell(command, timeout_s)
-            else:
-                result = subprocess.run(
-                    command, shell=True, capture_output=True, text=True,
-                    timeout=timeout_s, cwd=_PROJECT_DIR,
-                )
-            out = result.stdout.strip()
-            err = result.stderr.strip()
-            suffix = (
-                f"\n\n[exit code {result.returncode}]"
-                if result.returncode else ""
-            )
-            if out and err:
-                return completed(f"STDOUT:\n{out}\n\nSTDERR:\n{err}{suffix}", result.stdout, result.stderr, result.returncode)
-            if out:
-                return completed(f"{out}{suffix}", result.stdout, result.stderr, result.returncode)
-            if err:
-                return completed(f"STDERR:\n{err}{suffix}", result.stdout, result.stderr, result.returncode)
-            return completed(f"(no output){suffix}", result.stdout, result.stderr, result.returncode)
-        except subprocess.TimeoutExpired:
-            return f"ERROR: command timed out after {_format_timeout_seconds(timeout_s)}s"
-        except Exception as e:
-            return f"ERROR: {e}"
-
-    # Long-running path: poll the process to completion (up to 300 s) via the
-    # shared wait-and-recheck helper so we both wait it out AND report the
-    # elapsed time. Output is captured to temp files (not pipes) so a chatty
-    # installer can never deadlock on a full pipe buffer while we poll.
-    from osia.tools.task_wait import wait_and_verify
     try:
-        out_f = tempfile.TemporaryFile()
-        err_f = tempfile.TemporaryFile()
-    except Exception as e:
-        return f"ERROR: {e}"
-    script_path = None
-    try:
-        if sys.platform == "win32":
-            script_path = _write_windows_powershell_script(command)
-            proc = subprocess.Popen(
-                _windows_powershell_file_args(script_path),
-                stdout=out_f, stderr=err_f, cwd=_PROJECT_DIR,
-            )
+        if _is_long_running_command(command):
+            started = time.monotonic()
+            result = _run_long_command(command, timeout_s)
+            elapsed = time.monotonic() - started
+            suffix = f"\n\n[completed in {elapsed:.1f}s, exit code {result.returncode}]"
         else:
-            # start_new_session puts the shell in its own process group so a
-            # timeout can kill the WHOLE tree: with shell=True the installer is
-            # a grandchild of the shell, and proc.kill() alone would orphan it
-            # (it keeps running while we report "killed"). POSIX only — the
-            # win32 branch above launches powershell directly.
-            proc = subprocess.Popen(
-                command, shell=True, stdout=out_f, stderr=err_f,
-                cwd=_PROJECT_DIR, start_new_session=True,
-            )
-    except Exception as e:
-        out_f.close()
-        err_f.close()
-        _cleanup_temp_powershell_script(script_path)
-        return f"ERROR: {e}"
-    done, elapsed = wait_and_verify(
-        lambda: proc.poll() is not None,
-        timeout_s=timeout_s,
-        poll_interval_s=1.0,
-        description=f"bash: {command[:60]}",
+            result = (_run_windows_powershell(command, timeout_s) if sys.platform == "win32" else
+                      subprocess.run(command, shell=True, capture_output=True, text=True,
+                                     errors="replace", timeout=timeout_s, cwd=_PROJECT_DIR))
+            suffix = f"\n\n[exit code {result.returncode}]" if result.returncode else ""
+    except subprocess.TimeoutExpired:
+        return f"ERROR: command timed out after {_format_timeout_seconds(timeout_s)}s"
+    except Exception as exc:
+        return f"ERROR: {exc}"
+
+    out, err = result.stdout.strip(), result.stderr.strip()
+    if out and err:
+        text = f"STDOUT:\n{out}\n\nSTDERR:\n{err}"
+    elif err:
+        text = f"STDERR:\n{err}"
+    else:
+        text = out or "(no output)"
+    return ProcessOutput(
+        text + suffix, command=command, cwd=_PROJECT_DIR,
+        stdout=result.stdout, stderr=result.stderr, exit_code=result.returncode,
     )
-    if not done:
-        # Still running after the budget — kill the whole process group (so the
-        # installer grandchild dies too, not just the shell) and report honestly.
+
+
+def _run_long_command(command: str, timeout_s: float) -> subprocess.CompletedProcess:
+    """Wait for process exit without polling, using files for large outputs."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        script = None
         try:
             if sys.platform == "win32":
-                proc.kill()
+                script = _write_windows_powershell_script(command)
+                proc = subprocess.Popen(
+                    _windows_powershell_file_args(script), stdout=out, stderr=err, cwd=_PROJECT_DIR,
+                )
             else:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            proc.wait(timeout=3)
-        except Exception:
-            pass
-        out_f.close()
-        err_f.close()
-        _cleanup_temp_powershell_script(script_path)
-        return (
-            f"ERROR: command timed out after {_format_timeout_seconds(timeout_s)}s "
-            f"(elapsed {elapsed:.1f}s, still running — killed)"
-        )
-    try:
-        out_f.seek(0)
-        err_f.seek(0)
-        raw_out = out_f.read().decode("utf-8", "replace")
-        raw_err = err_f.read().decode("utf-8", "replace")
-        out, err = raw_out.strip(), raw_err.strip()
-    finally:
-        out_f.close()
-        err_f.close()
-        _cleanup_temp_powershell_script(script_path)
-    suffix = f"\n\n[completed in {elapsed:.1f}s, exit code {proc.returncode}]"
-    if out and err:
-        return completed(f"STDOUT:\n{out}\n\nSTDERR:\n{err}{suffix}", raw_out, raw_err, proc.returncode)
-    if out:
-        return completed(f"{out}{suffix}", raw_out, raw_err, proc.returncode)
-    if err:
-        return completed(f"STDERR:\n{err}{suffix}", raw_out, raw_err, proc.returncode)
-    return completed(f"(no output){suffix}", raw_out, raw_err, proc.returncode)
+                proc = subprocess.Popen(
+                    command, shell=True, stdout=out, stderr=err,
+                    cwd=_PROJECT_DIR, start_new_session=True,
+                )
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=timeout_s)
+                except subprocess.TimeoutExpired:
+                    try:
+                        if sys.platform == "win32":
+                            proc.kill()
+                        else:
+                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        proc.wait(timeout=3)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    raise
+            out.seek(0)
+            err.seek(0)
+            return subprocess.CompletedProcess(
+                command, proc.returncode,
+                out.read().decode("utf-8", "replace"), err.read().decode("utf-8", "replace"),
+            )
+        finally:
+            _cleanup_temp_powershell_script(script)
 
 
 def tool_read_file(path: str) -> str:
@@ -1251,7 +1204,9 @@ def tool_write_file(path: str, content: str) -> str:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             f.write(content)
-        return f"Successfully wrote {len(content)} bytes to {path}"
+            f.flush()
+            size = os.fstat(f.fileno()).st_size
+        return f"Successfully wrote {size} bytes to {path}"
     except Exception as e:
         return f"ERROR: writing file: {e}"
 
@@ -1836,16 +1791,6 @@ def tool_delete_file(path: str) -> str:
         return "ERROR: deletion dispatch unavailable; nothing was deleted"
 
 
-def tool_run_command(command: str, timeout=None) -> str:
-    """Run a bash command and return its output. Alias for bash."""
-    handled, deletion_result = _authorized_shell_deletion(
-        "run_command", command, timeout,
-    )
-    if handled:
-        return deletion_result
-    return tool_bash(command, timeout=timeout)
-
-
 def _screenshot_is_blank(path: str) -> bool:
     """Cheap all-black detector for captures that silently failed.
 
@@ -2215,7 +2160,7 @@ def tool_edit_file_lines(path: str, start_line: int, end_line: int, new_content:
         start = int(start_line)
         end = int(end_line)
     except (TypeError, ValueError):
-        return f"ERROR: start_line and end_line must be integers"
+        return "ERROR: start_line and end_line must be integers"
     if start < 1 or end < start:
         return f"ERROR: invalid range start_line={start}, end_line={end}"
     try:
@@ -2256,8 +2201,12 @@ def tool_edit_file_lines(path: str, start_line: int, end_line: int, new_content:
 
 # ── System tools ───────────────────────────────────────────────────────────
 
-def tool_get_system_info() -> str:
-    """Return a snapshot of CPU, RAM and disk usage."""
+def tool_get_system_info(path: str | None = None) -> str:
+    """Return only the requested directory, or the usual resource snapshot."""
+    if path == "desktop":
+        return get_desktop_path()
+    if path == "project":
+        return _PROJECT_DIR
     try:
         cpu_pct = psutil.cpu_percent(interval=0.3)
         cores = psutil.cpu_count(logical=True)
@@ -4097,34 +4046,6 @@ def _model_result_text(result, tool_name: str = "") -> str:
     return _result_text(result)
 
 
-def _retain_only_attempted_provisional_call(messages, tool_name, arguments):
-    """Drop unexecuted siblings from a suspended model-selected tool batch."""
-
-    name = str(tool_name or "")
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", name):
-        return False
-    call = {"tool": name}
-    if isinstance(arguments, dict):
-        call.update(arguments)
-    try:
-        content = (
-            "<tool_call>\n"
-            + json.dumps(call, ensure_ascii=False)
-            + "\n</tool_call>"
-        )
-    except (TypeError, ValueError, OverflowError):
-        return False
-    for message in reversed(messages if isinstance(messages, list) else []):
-        if (
-            isinstance(message, dict)
-            and message.get("role") == "assistant"
-            and message.get("_provisional") is True
-        ):
-            message["content"] = content
-            return True
-    return False
-
-
 def _unfinished_execution_prompt(state: dict) -> str:
     """Render one provider-only semantic continuation decision contract."""
 
@@ -4837,7 +4758,7 @@ def _bind_durable_primitive_receipt(
 def _persist_tool_attempt_terminal(
     store, attempt_id: str, record, *, reason_code: str = "tool_receipt",
 ):
-    from osia.tool_attempts import TERMINAL_STATUSES, ToolAttemptStatus
+    from osia.tool_attempts import ToolAttemptStatus
     from osia.tool_contracts import ExecutionOutcome
 
     current = store.get_attempt(attempt_id) or {}
@@ -5363,7 +5284,6 @@ def _execute_tool_with_policy(
     from osia.tool_contracts import (
         ExecutionOutcome,
         RetryPolicy,
-        SideEffectClass,
         ToolExecutionRecord,
         ToolValidationError,
         persistence_contract,
@@ -6441,70 +6361,15 @@ def strip_bare_tool_json(text: str) -> str:
     return "".join(parts)
 
 
-def _looks_like_pure_markup(text: str) -> bool:
-    """True when ``text`` is genuinely tool/reasoning markup that display
-    surfaces must hide entirely: a reasoning block (closed or truncated),
-    a ``<tool_call>``/``<tool_result>`` block, a Llama special-token
-    payload, bare ``{"tool": ...}`` JSON, or the tool-result feedback
-    instruction. Used by ``strip_tool_artifacts`` to tell "correctly hidden
-    markup" apart from "normal response wrongly stripped to empty".
-    """
-    stripped = text.strip()
-    if not stripped:
-        return True
-    # Reasoning or tool blocks (closed or truncated) at the start.
-    if re.match(r'^<(?:think(?:ing)?|tool_call|tool_result)>', stripped):
-        return True
-    # DeepSeek DSML protocol tokens (closed or truncated).
-    if _DSML_ANY_TOKEN_PATTERN.search(stripped):
-        return True
-    # Llama special tokens at the start (<|python_tag|>, <|start_header_id|>, …).
-    if stripped.startswith("<|"):
-        return True
-    # Bare {"tool": ...} JSON naming a known tool, on its own line.
-    if has_tool_markup(stripped):
-        return True
-    # The tool-result feedback instruction echoed alone.
-    if stripped.startswith("Please continue with your response"):
-        return True
-    return False
-
-
 def strip_tool_artifacts(text: str) -> str:
-    """One-stop display cleaner: remove every kind of tool/reasoning markup
-    a model can leak into visible text — reasoning blocks, ``<tool_call>``/
-    ``<tool_result>`` blocks, Llama special tokens, orphan tags, bare
-    ``{"tool": ...}`` JSON objects, and the tool-result feedback
-    instruction. Display surfaces (GUI chat bubbles, history rendering)
-    call this before showing a message; a message that comes back empty
-    must not be rendered at all.
+    """Remove protocol scaffolding only. Never recover or log hidden markup."""
+    from osia.tool_attempts import is_internal_tool_control_text
 
-    Guard: stripping must never turn a normal response into an invisible
-    message. If the cleaned text is empty but the raw text was not, and the
-    raw text doesn't actually look like pure tool/reasoning markup, a
-    warning is logged and the raw text is returned instead of "".
-    """
     if not text:
         return ""
-    cleaned = strip_reasoning_blocks(text)
-    cleaned = strip_raw_tool_tags(cleaned)
-    cleaned = strip_bare_tool_json(cleaned)
-    cleaned = cleaned.replace(
-        "Please continue with your response based on these results.", ""
-    ).strip()
-    if cleaned or not text.strip():
-        return cleaned
-    # Stripping emptied a non-empty message. That is correct for real
-    # markup (intermediate tool-call rounds, reasoning blocks, tool-result
-    # echoes — those must stay hidden or they render as raw JSON/phantom
-    # bubbles), but a normal response must never vanish.
-    if _looks_like_pure_markup(text):
-        return ""
-    print(
-        "[WARN] strip_tool_artifacts: stripping emptied a non-markup message "
-        f"— returning raw text instead ({text.strip()[:120]!r})"
-    )
-    return text.strip()
+    cleaned = strip_bare_tool_json(strip_raw_tool_tags(strip_reasoning_blocks(text)))
+    cleaned = cleaned.replace("Please continue with your response based on these results.", "").strip()
+    return "" if is_internal_tool_control_text(cleaned) else cleaned
 
 
 def _extract_public_progress_narration(text: object) -> str:
@@ -6944,47 +6809,6 @@ def _document_extraction_failed(tool_name: str, result) -> bool:
     return _document_extraction_error_category(tool_name, result) is not None
 
 
-def _compact_logical_messages(messages: list, keep_recent: int) -> list:
-    """Deterministically compact an over-budget context.
-
-    Instructions and the latest user objective are always kept, so compaction
-    never changes the canonical request; only the oldest conversational turns
-    are dropped.  This is a technical continuation of the same turn.
-    """
-
-    from osia.conversation_context import _is_tool_result
-
-    instructions = [
-        message for message in messages
-        if isinstance(message, dict)
-        and message.get("role") in {"system", "developer"}
-    ]
-    conversational = [
-        message for message in messages
-        if isinstance(message, dict)
-        and message.get("role") not in {"system", "developer"}
-    ]
-    start = max(0, len(conversational) - max(0, keep_recent))
-    if start < len(conversational) and _is_tool_result(conversational[start]):
-        while start and _is_tool_result(conversational[start - 1]):
-            start -= 1
-        if start and conversational[start - 1].get("role") == "assistant":
-            start -= 1
-    tail = conversational[start:]
-    latest_user = next(
-        (
-            message for message in reversed(conversational)
-            if message.get("role") == "user" and not message.get("_internal") and not _is_tool_result(message)
-        ),
-        None,
-    )
-    if latest_user is not None and not any(
-        message is latest_user for message in tail
-    ):
-        tail = [latest_user, *tail]
-    return [*instructions, *tail]
-
-
 def _sanitize_persisted_history_message(msg: dict) -> dict | None:
     """Drop per-turn tool scaffolding before history crosses turn boundaries."""
     if not isinstance(msg, dict):
@@ -7067,9 +6891,64 @@ class _LiveResponseHistory(list):
     """Private Responses frames from one running turn, never from saved history."""
 
 
+def _chat_client(provider, url, key, headers=None):
+    """Use one transport policy for primary, rotated and fallback clients."""
+    from osia.claude_messages import provider_client
+    from osia.local_model_discovery import _is_loopback
+    from osia.models import LOCAL_PROVIDERS
+
+    options = {}
+    if provider in LOCAL_PROVIDERS and _is_loopback(url):
+        import httpx
+        import ssl
+        from openai import DEFAULT_TIMEOUT
+
+        # Never route a local conversation via a system proxy or a redirect.
+        # Plain loopback HTTP needs no CA scan. HTTPS retains full validation.
+        options["http_client"] = httpx.Client(
+            timeout=DEFAULT_TIMEOUT, trust_env=False, follow_redirects=False,
+            verify=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT) if url.lower().startswith("http://") else True,
+        )
+    return provider_client(OpenAI(
+        base_url=url, api_key=key, default_headers=headers, **options,
+    ), provider)
+
+
+def _completion_request(agent, *, stream=False):
+    """Streaming and ordinary Chat share the same model, tools and context."""
+    from osia.models import LOCAL_PROVIDERS, model_metadata
+    from osia.native_tool_feedback import completion_input, request_tools
+
+    tools = request_tools(agent.provider, agent.model, agent.client)
+    messages = agent._wire_messages(tools=tools) if tools else agent._wire_messages()
+    kwargs = {"model": agent.model, "messages": messages}
+    if tools:
+        kwargs["tools"] = tools
+    if stream:
+        kwargs["stream"] = True
+    timeout = agent._provider_request_timeout()
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if agent.provider in LOCAL_PROVIDERS:
+        kwargs["messages"] = completion_input(messages)
+        metadata = model_metadata(agent.provider, agent.model) or {}
+        if not tools and metadata.get("runtime") in {"llamacpp", "lmstudio", "ollama"}:
+            # End a textual proposal at its actual protocol delimiter so a
+            # small model receives the observation before generating dependent
+            # arguments. The parser accepts a missing closing delimiter. No
+            # proposed call is filtered and the same turn can continue.
+            kwargs["stop"] = ["</tool_call>"]
+    return kwargs
+
+
 class OSIAAgent:
+    @cached_property
+    def client(self):
+        # Most callers bind the exact provider immediately after construction.
+        # Do not construct and throw away an unused default HTTP connection pool.
+        return _chat_client(self.provider, self._active_base_url, self._api_key, self._default_headers)
+
     def __init__(self, model: str = MODEL, base_url: str = OLLAMA_BASE_URL, lang: str = None):
-        self.client = OpenAI(base_url=base_url, api_key="ollama")
         self.model = model
         self.provider = "ollama"
         self.lang = normalize_locale(lang) or i18n.get_language()
@@ -7300,12 +7179,10 @@ class OSIAAgent:
         # inventory on every turn.  Terminality/GoalContract/ExecutionStrategy
         # state must not remove a visible capability; a dispatch-time guard
         # rejects any call that the current execution state does not allow.
-        return get_system_prompt(
-            self.lang,
-            self.model,
-            self.provider,
-            self.turn_context,
+        self._generated_prompt = get_system_prompt(
+            self.lang, self.model, self.provider, self.turn_context,
         )
+        return self._generated_prompt
 
     def set_turn_context(self, context: TurnContext) -> None:
         """Attach turn correlation and the locale used for application-owned notices."""
@@ -10005,10 +9882,6 @@ class OSIAAgent:
             "Repeating an action is allowed; report unknown effects truthfully."
         )
         metadata = self._tool_attempt_metadata or {}
-        previous_disable_hierarchy = bool(
-            getattr(self, "_disable_hierarchy_for_turn", False)
-        )
-        self._disable_hierarchy_for_turn = True
         self._resume_effect_barrier = True
         self._resume_unknown_effect = outcome in {
             ExecutionOutcome.OUTCOME_UNKNOWN.value,
@@ -10081,7 +9954,6 @@ class OSIAAgent:
             return final_text
         finally:
             self._in_use = False
-            self._disable_hierarchy_for_turn = previous_disable_hierarchy
             self._resume_effect_barrier = False
             self._resume_unknown_effect = False
 
@@ -10337,45 +10209,22 @@ class OSIAAgent:
         from osia.deepseek import migrate_model_id
         model_id = migrate_model_id(provider, model_id)
         cfg = PROVIDERS.get(provider, PROVIDERS["ollama"])
-        # API key fallback hierarchy: when the user configured an ordered key
-        # list for this provider (api_key_fallbacks), it is authoritative —
-        # key[0] is the primary used here; the rest are tried in run() on a
-        # 429/auth error. Otherwise the single saved key (api_keys.json) is
-        # used, exactly as before. Reset the per-turn key cursor to the primary.
         self._api_key_chain = self._provider_key_chain(provider)
         self._api_key_index = 0
         api_key = self._api_key_chain[0] if self._api_key_chain else "ollama"
 
-        if not api_key:
-            api_key = "ollama"  # placeholder; request will likely 401 if used
-
-        # Every provider authenticates with its own API key. Anthropic uses
-        # its standard endpoint with the ``x-api-key`` header; all other
-        # providers (OpenAI, DeepSeek, Google, xAI, Groq) are OpenAI-compatible
-        # and use Bearer auth, which the OpenAI client derives from
-        # ``api_key`` automatically.
         default_headers: dict[str, str] | None = None
         if provider == "anthropic":
             from osia.anthropic_api import request_headers
             default_headers = request_headers(api_key)
 
-        # API endpoint fallback (Bloc 5): resolve the provider's *effective*
-        # primary base_url (honouring any user override) and remember the
-        # optional fallback URL + the auth bits, so run() can rebuild the
-        # client against the fallback endpoint on a connection/timeout error.
         self._api_key = api_key
         self._default_headers = default_headers
         self._primary_base_url = endpoint_for_provider(provider) or cfg["base_url"]
         self._fallback_base_url = fallback_endpoint_for_provider(provider)
         self._active_base_url = self._primary_base_url
 
-        self.client = OpenAI(
-            base_url=self._primary_base_url,
-            api_key=api_key,
-            default_headers=default_headers,
-        )
-        from osia.claude_messages import provider_client
-        self.client = provider_client(self.client, provider)
+        self.client = _chat_client(provider, self._primary_base_url, api_key, default_headers)
         self.model = model_id
         self.provider = provider
         # Refresh the system message so the model/provider line at the
@@ -10393,32 +10242,11 @@ class OSIAAgent:
         fallback = self._fallback_base_url
         if not fallback or self._active_base_url == fallback:
             return False
-        self.client = OpenAI(
-            base_url=fallback,
-            api_key=self._api_key,
-            default_headers=self._default_headers,
-        )
-        from osia.claude_messages import provider_client
-        self.client = provider_client(self.client, self.provider)
+        self.client = _chat_client(self.provider, fallback, self._api_key, self._default_headers)
         self._active_base_url = fallback
         return True
 
-    # ── API key fallback hierarchy ─────────────────────────────────────────
-    # Each provider can have an ordered list of API keys (api_key_fallbacks):
-    # key[0] is the primary, the rest are tried in turn on a 429/auth error
-    # BEFORE the AI Task Hierarchy advances to a different model.
-
     def _provider_key_chain(self, provider: str) -> list:
-        """Ordered list of API keys to try for ``provider``.
-
-        Delegates to the shared :func:`osia.utils.key_chain.iter_keys` so the
-        main chat path and every other provider call site (vision, TTS, STT)
-        resolve the **identical** chain: the user's ``api_key_fallbacks`` list
-        when set (key[0] = primary, the rest = fallbacks), otherwise the single
-        saved key from ``api_keys.json``; ollama needs no key; blank entries are
-        dropped. Behaviour is unchanged from the previous inline implementation —
-        run()'s rotation on a 429/auth error still drives this list.
-        """
         from osia.utils.key_chain import iter_keys
         return iter_keys(provider)
 
@@ -10439,158 +10267,16 @@ class OSIAAgent:
         if self.provider == "anthropic":
             from osia.anthropic_api import request_headers
             self._default_headers = request_headers(new_key)
-        self.client = OpenAI(
-            base_url=self._active_base_url,
-            api_key=new_key,
-            default_headers=self._default_headers,
-        )
-        from osia.claude_messages import provider_client
-        self.client = provider_client(self.client, self.provider)
+        self.client = _chat_client(self.provider, self._active_base_url, new_key, self._default_headers)
         return self._api_key_index + 1
 
-    # ── Task-hierarchy routing (Bloc 3) ───────────────────────────────────
-    # Classify each turn (heavy/medium) and try an ordered fallback chain of
-    # "provider:model" entries, advancing to the next model ONLY on a
-    # technical/API error (429, 5xx, auth, timeout, connection). Normal
-    # responses and content/client errors never trigger a fallback. When no
-    # chain is configured for the task, the manually selected model is used
-    # unchanged.
-
-    @staticmethod
-    def _parse_hierarchy_entry(entry):
-        """Parse a ``"provider:model"`` (or bare ``"model"``) chain entry into
-        ``(provider_or_None, model_id)``; returns ``None`` for blanks. Model
-        ids never contain ':' (Groq ids use '/'), so one split is safe.
-        """
-        if not isinstance(entry, str):
-            return None
-        entry = entry.strip()
-        if not entry:
-            return None
-        if ":" in entry:
-            provider, model_id = entry.split(":", 1)
-            provider = provider.strip() or None
-            model_id = model_id.strip()
-        else:
-            provider, model_id = None, entry
-        if not model_id:
-            return None
-        return (provider, model_id)
-
-    def _fmt_route(self, candidate) -> str:
-        """Format a ``(provider, model_id)`` candidate as ``provider:model``."""
-        provider, model_id = candidate
-        if not provider:
-            try:
-                from osia.models import provider_for_model
-                provider = provider_for_model(model_id)
-            except Exception:
-                provider = "?"
-        return f"{provider}:{model_id}"
-
     def _resolve_route(self, user_input: str):
-        """Classify the task and return ``(category, candidates)``.
+        """Legacy hook. A turn is already bound, so it has no alternate routes."""
+        return "medium", []
 
-        ``candidates`` is the ordered, de-duplicated list of
-        ``(provider, model_id)`` tuples from the configured chain for that
-        category. Returns an empty list when no hierarchy is configured — the
-        caller then leaves the currently selected model untouched.
-        """
-        try:
-            from osia.task_router import classify_task
-            from osia.config import get_setting
-            category = classify_task(user_input)
-            hierarchy = get_setting("ai_hierarchy", {}) or {}
-            raw_chain = hierarchy.get(category) or []
-        except Exception:
-            return ("medium", [])
-        candidates = []
-        seen = set()
-        for entry in raw_chain:
-            parsed = self._parse_hierarchy_entry(entry)
-            if parsed is None or parsed in seen:
-                continue
-            seen.add(parsed)
-            candidates.append(parsed)
-        return (category, candidates)
-
-    @staticmethod
-    def _error_status(e):
-        """Extract an HTTP status code from an OpenAI-SDK / requests error."""
-        return (
-            getattr(e, "status_code", None)
-            or getattr(getattr(e, "response", None), "status_code", None)
-        )
-
-    def _is_technical_error(self, e, status=None) -> bool:
-        """True for transient/technical API failures that warrant a model
-        fallback: rate limits (429), server errors (5xx), auth errors
-        (401/403), request timeout (408), timeouts and connection drops.
-
-        Returns False for client/content errors (400/404/422 …) and anything
-        that is not an API/transport failure — those must NOT silently switch
-        the model.
-        """
-        if hasattr(e, "allow_fallback"):
-            return bool(getattr(e, "allow_fallback"))
-        if status is None:
-            status = self._error_status(e)
-        if isinstance(status, int):
-            return status == 429 or status >= 500 or status in (401, 403, 408)
-        # No HTTP status (timeouts, connection resets): classify by type/name.
-        name = type(e).__name__.lower()
-        if any(s in name for s in ("timeout", "connection", "serviceunavailable")):
-            return True
-        msg = str(e).lower()
-        return any(
-            s in msg
-            for s in ("timed out", "timeout", "connection error",
-                      "connection reset", "temporarily unavailable", "rate limit")
-        )
-
-    def _technical_error_reason(self, e, status=None) -> str:
-        """Short label for the fallback log line ('429', '503', a type name…)."""
-        if status is None:
-            status = self._error_status(e)
-        if isinstance(status, int):
-            return str(status)
-        return type(e).__name__
-
-    def _wire_messages(self) -> list:
-        """Build the bounded exact message list sent to the provider.
-
-        Two wire-only normalisations are applied to a SHALLOW copy — never to
-        ``self.messages`` itself, so conversation history, persistence and what
-        the model reads stay untouched:
-
-        1. **Strip internal-only keys (WOR-83).** Model-steering frames added by
-           the anti-loop / hallucination / empty-response guards carry an
-           ``_internal`` marker (and, defensively, any future ``_``-prefixed
-           bookkeeping key). The OpenAI-compatible client forwards unknown
-           message keys to the provider and several reject them with a 400, so
-           every ``_``-prefixed key is removed here. ``role`` and ``content``
-           are kept verbatim — the model still reads the steering text.
-
-        2. **Coalesce consecutive same-role text frames.** Those steering frames
-           are role:``"user"`` purely to keep provider-required user/assistant
-           alternation. Once they are filtered out of the PERSISTED history
-           (see ``exported_history``), a reloaded conversation can place two
-           ``assistant`` frames back to back (tool-call record + summary), which
-           strict providers reject (DeepSeek: "does not support successive
-           user or assistant messages"; Anthropic OpenAI-compat: "Multiple
-           assistant messages in block"). Merging adjacent same-role STRING
-           frames restores the alternation invariant the codebase already
-           maintains. Frames with non-string (vision/list) content are never
-           merged, and the merge only fires when such a duplicate exists, so
-           normal turns are unaffected.
-
-        The deterministic context builder then keeps the full logical history
-        while it fits, or adds a local critical-excerpt note plus recent turns.
-        ChatGPT Account keeps the full projection for Codex's native thread and
-        compaction instead of receiving that local excerpt note.
-        """
+    def _wire_messages(self, *, tools=None) -> list:
+        """Project one validated wire window. Never drop older rows to hide a validation error."""
         from osia.conversation_context import (
-            ContextBuildError,
             build_context,
             record_context_receipt,
         )
@@ -10602,11 +10288,20 @@ class OSIAAgent:
         # Visual projection replaces frame content, and build_context owns
         # the deep copy. Avoid cloning private reasoning and fallbacks twice.
         logical = [dict(message) if isinstance(message, dict) else message for message in window]
-        schema_tokens = 0
-        if uses_responses(self.provider, self.model):
-            # Schemas are outside "input", but still occupy the model window.
-            schemas = json.dumps(native_tools(), ensure_ascii=False, separators=(",", ":"))
-            schema_tokens = (len(schemas.encode("utf-8")) + 1) // 2
+        from osia.native_tool_feedback import complete_catalogue, schema_tokens as count_schemas
+
+        responses = uses_responses(self.provider, self.model)
+        if tools is None and responses:
+            tools = native_tools()
+        schema_tokens = count_schemas(tools) if tools else 0
+        if (tools and not responses and logical and logical[0].get("role") == "system"
+                and logical[0].get("content") is getattr(self, "_generated_prompt", None)
+                and complete_catalogue(tools)):
+            # Strip only our own duplicate inventory. Custom system frames,
+            # incomplete native sets and text-only transports keep their tools.
+            logical[0]["content"] = get_system_prompt(
+                self.lang, self.model, self.provider, self.turn_context, native_catalogue=True,
+            )
         history_cache = getattr(self, "_visual_history_cache", None)
         if history_cache is None:
             history_cache = self._visual_history_cache = {}
@@ -10642,23 +10337,8 @@ class OSIAAgent:
                 ),
                 force_compaction=bool(getattr(self, "_compact_history", False)),
                 tool_schema_tokens=schema_tokens,
+                folder_cache=getattr(self, "_folder_context_cache", None),
             )
-
-        def _bounded_context(context_messages: list):
-            try:
-                return _build_wire_context(context_messages)
-            except ContextBuildError as error:
-                if self.provider == "chatgpt_account":
-                    # Codex owns its persistent history and native compaction.
-                    # Never replace it with OSIA's local excerpt fallback.
-                    raise
-                # Compact only the context of this same canonical turn.
-                for keep_recent in (16, 10, 6, 2):
-                    try:
-                        return _build_wire_context(_compact_logical_messages(context_messages, keep_recent))
-                    except ContextBuildError:
-                        continue
-                raise error
 
         def _adapt_context(context):
             return adapt_messages_for_provider(
@@ -10668,7 +10348,7 @@ class OSIAAgent:
                             or getattr(self.turn_context, "turn_ref", "") or ""),
             )
 
-        result = _bounded_context(logical)
+        result = _build_wire_context(logical)
         try:
             wire = _adapt_context(result)
         except ImageInputError:
@@ -10679,7 +10359,7 @@ class OSIAAgent:
                 raise
             for frame in historical:
                 frame["content"] = _history_text_for_hygiene(frame["content"])
-            result = _bounded_context(logical)
+            result = _build_wire_context(logical)
             wire = _adapt_context(result)
         if window is not self.messages:
             result.receipt["provider_compaction_applied"] = True
@@ -10783,14 +10463,7 @@ class OSIAAgent:
             emit=self._emit_public_model_narration,
         )
         self._streamed_provider_message = None
-        create_kwargs = {
-            "model": self.model,
-            "messages": self._wire_messages(),
-            "stream": True,
-        }
-        request_timeout = self._provider_request_timeout()
-        if request_timeout is not None:
-            create_kwargs["timeout"] = request_timeout
+        create_kwargs = _completion_request(self, stream=True)
         reasoning_request = self._reasoning_request()
         create_kwargs.update(reasoning_request.get("kwargs") or {})
         outcome_recorded = False
@@ -12839,7 +12512,8 @@ class OSIAAgent:
             # driver. A durable resume, another route or an incomplete batch
             # must never acquire private output from a previous turn.
             live = (
-                self.messages is not initial_messages
+                initial_messages is not None
+                and self.messages is not initial_messages
                 and len(self.messages) > 1
                 and strategy is None
                 and (self.provider, self.model) == initial_route
@@ -12859,7 +12533,7 @@ class OSIAAgent:
             segment_history = _LiveResponseHistory(self.messages[1:]) if live else None
 
         from osia.responses_api import uses_responses
-        initial_messages = self.messages
+        initial_messages = getattr(self, "messages", None)
         initial_route = (self.provider, self.model)
         segment_input = initial_input
         segment_strategy = initial_strategy_id
@@ -13269,10 +12943,6 @@ class OSIAAgent:
             stable_turn_id,
             bind_local=True,
         )
-        previous_disable_hierarchy = bool(
-            getattr(self, "_disable_hierarchy_for_turn", False)
-        )
-        self._disable_hierarchy_for_turn = True
         try:
             return self._drive_terminal_turn(
                 controller,
@@ -13288,7 +12958,6 @@ class OSIAAgent:
                 client_locale=client_locale,
             )
         finally:
-            self._disable_hierarchy_for_turn = previous_disable_hierarchy
             self._clear_execution_generation_context(
                 stable_turn_id, execution_generation,
             )
@@ -13474,6 +13143,7 @@ class OSIAAgent:
                         turn_guard=turn_guard,
                     )
             finally:
+                self._folder_context_cache = {}
                 _desktop_scene.end_desktop_turn(desktop_tokens)
                 _desktop_scene.reset_effective_model(model_route_token)
 
@@ -13567,37 +13237,11 @@ class OSIAAgent:
                   on_first_token=None, current_conversation_id: str | None = None,
                   canonical_output: bool = True,
                   turn_guard: "_AntiLoopGuard | None" = None) -> str:
-        """Run the agent loop: send user input, handle tool calls, return final response.
+        """Run the selected model until the turn is resolved.
 
-        Each round runs the tool pipeline in strict order: ``<think>``
-        blocks are stripped first, tool calls are parsed with the universal
-        parser (native structured calls, XML blocks, bare JSON, Llama
-        python-tag payloads — tried in that priority order) and executed
-        BEFORE any tag stripping, and raw tool markup is stripped only from
-        the final text once all execution decisions are done.
-
-        If ``on_sentence`` is provided, provider deltas are parsed and buffered
-        per round. The callback is invoked exactly once with the cleaned
-        canonical final; prose from rounds that contain tool calls is discarded.
-        Tool markup and internal reasoning are never displayed or spoken.
-
-        The returned response (and the assistant messages stored in
-        history) has reasoning blocks and raw tool XML tags stripped —
-        the user must never see them in mobile or hear them in TTS.
-
-        If ``history`` is provided, it replaces the agent's internal
-        conversation history (excluding the system prompt) for this run.
-        After the call, callers can read ``self.messages[1:]`` to retrieve
-        the updated history (system prompt is at index 0).
-
-        ``max_tokens`` is DEPRECATED and ignored. OSIA sends no
-        ``max_tokens`` on model calls; provider-native limits still apply.
-        A provider-reported length stop is an incomplete response.
-
-        ``max_tool_rounds`` is DEPRECATED and ignored. There is no round,
-        cycle or duration ceiling: the loop runs for as many rounds as the
-        objective needs. ``_AntiLoopGuard`` only records sanitized tool names. It never refuses a call based on
-        repetition, action identity, or prior outcomes.
+        Parse native and textual calls before removing private markup from
+        public output. Legacy max_tokens and max_tool_rounds are ignored.
+        A provider length stop is incomplete. The action log observes only.
         """
         scheduled_execution = _SCHEDULED_EXECUTION_CONTEXT.get()
         # Canonical segments already receive the correlated tool receipt. An
@@ -13618,6 +13262,7 @@ class OSIAAgent:
         # Preserve canonical references. The provider projection resolves a
         # bounded set of historical images without replaying tool results.
         self._visual_history_cache = {}
+        self._folder_context_cache = {}
         canonical_history = []
         previous = list(history) if history is not None else list(self.messages[1:])
         controller = _CURRENT_TERMINALITY_CONTROLLER.get()
@@ -13827,17 +13472,12 @@ class OSIAAgent:
         # event, but safe prose may be projected live as a replaceable draft.
         # Public prose is forwarded in the language the model emits. Callers must not
         # persist or speak these callbacks until `run()` returns its one final.
-        _stream_emitted = {"v": False}
-        provisional_sentences: list[str] = []
-        visible_round_sentences: list[str] = []
+        visible_round_emitted = False
         if on_sentence is not None:
-            def _on_sentence_cb(
-                _text,
-                _flag=_stream_emitted,
-            ):
+            def _on_sentence_cb(_text):
+                nonlocal visible_round_emitted
                 parser_approved = isinstance(_text, ValidatedLiveAssistantChunk)
                 _text = self._redact_semantic_form_values(_text)
-                provisional_sentences.append(_text)
                 # Legacy/raw callbacks have not established whether a fragment
                 # belongs to public prose, a tool round or private reasoning.
                 # Only the parser's public chunks may be projected live.
@@ -13847,8 +13487,7 @@ class OSIAAgent:
                     on_sentence(ValidatedLiveAssistantChunk(_text))
                 except Exception:
                     return None
-                visible_round_sentences.append(_text)
-                _flag["v"] = True
+                visible_round_emitted = True
                 return None
         else:
             _on_sentence_cb = on_sentence
@@ -13966,8 +13605,6 @@ class OSIAAgent:
                 "ERROR: The selected model identity changed during argument "
                 f"recovery; the new call was not executed{suffix}."
             )
-            if canonical_output:
-                content = clean_response(content)
             if on_sentence is not None:
                 try:
                     on_sentence(content)
@@ -14011,8 +13648,7 @@ class OSIAAgent:
             round_number += 1
             self._provider_commentary_source = "assistant:" + secrets.token_hex(16)
             self._mark_document_private_history()
-            provisional_sentences.clear()
-            visible_round_sentences.clear()
+            visible_round_emitted = False
             reasoning_request = None
             reasoning_outcome_recorded = False
             provider_native_handoff = {}
@@ -14037,20 +13673,13 @@ class OSIAAgent:
                     # sink even while canonical final sentences are buffered.
                     message = None
                     self._streamed_provider_message = None
-                    _stream_emitted["v"] = False  # reset per attempt
                     content = self._stream_with_sentences(
                         _on_sentence_cb if on_sentence is not None else lambda _text: None,
                         on_first_token=on_first_token,
                     )
                     message = self._streamed_provider_message
                 else:
-                    create_kwargs = {
-                        "model": self.model,
-                        "messages": self._wire_messages(),
-                    }
-                    request_timeout = self._provider_request_timeout()
-                    if request_timeout is not None:
-                        create_kwargs["timeout"] = request_timeout
+                    create_kwargs = _completion_request(self)
                     reasoning_request = self._reasoning_request()
                     create_kwargs.update(reasoning_request.get("kwargs") or {})
                     response = self.client.chat.completions.create(**create_kwargs)
@@ -14136,7 +13765,6 @@ class OSIAAgent:
                     and getattr(e, "reformulatable_native_action", False)
                 )
                 if reformulatable_native_action:
-                    provisional_sentences.clear()
                     self.messages.append({
                         "role": "user",
                         "_internal": True,
@@ -14151,10 +13779,7 @@ class OSIAAgent:
                         ),
                     })
                     continue
-                status = (
-                    getattr(e, "status_code", None)
-                    or getattr(getattr(e, "response", None), "status_code", None)
-                )
+                status = _provider_error_status(e)
                 failure_category = provider_failure_category(e, status)
                 image_reason = str(getattr(e, "reason_code", "") or "")
                 if image_reason.startswith("IMAGE_"):
@@ -14172,12 +13797,6 @@ class OSIAAgent:
                         f"status=429 category={failure_category} "
                         f"retry_after={'bounded' if retry_after is not None else 'absent_or_unbounded'}"
                     )
-                # Task-hierarchy fallback (Bloc 3): on a technical/API error,
-                # advance to the next model in the chain and retry this turn.
-                # `self.messages` is unchanged on a failed call, so the retry
-                # re-sends a clean conversation to the next model. Non-technical
-                # errors and an exhausted chain re-raise exactly as before.
-                #
                 # Buffered textual deltas are safe to discard and retry. Native
                 # actions and committed account turns are not replay-safe.
                 _already_streamed = (
@@ -14192,7 +13811,7 @@ class OSIAAgent:
                 retry_marker = (
                     self.provider,
                     self.model,
-                    getattr(self, "_api_key_pos", 0),
+                    getattr(self, "_api_key_index", 0),
                 )
                 if (status == 429
                         and failure_category == "transient_rate_limit"
@@ -14203,24 +13822,17 @@ class OSIAAgent:
                     time.sleep(float(retry_after))
                     continue
 
-                # API endpoint fallback (Bloc 5): a connection/timeout failure
-                # against the PRIMARY endpoint is retried once against the
-                # provider's configured fallback base_url — same model, key and
-                # headers, only the endpoint changes. Tried BEFORE the model
-                # hierarchy so a transient endpoint blip doesn't burn a model
-                # slot. Only transport-level failures (no HTTP status) qualify:
-                # a 401/403/429 is an account/key issue a mirror won't fix.
-                # Skipped once sentences were streamed (re-running would
-                # re-speak the reply's opening).
+                # Fail over within this provider only on a transport failure
+                # before execution. Authentication failures use the key chain.
                 if (not endpoint_fallback_tried
                         and status is None
-                        and self._is_technical_error(e, status)
+                        and getattr(e, "allow_fallback", is_technical_error(e, status))
                         and not _already_streamed
                         and self._activate_fallback_endpoint()):
                     endpoint_fallback_tried = True
                     print(f"[AGENT] primary endpoint for provider={self.provider} "
-                          f"failed ({self._technical_error_reason(e, status)}), "
-                          f"retrying on fallback {self._active_base_url}")
+                          f"failed ({technical_error_reason(e, status)}), "
+                          "retrying on configured fallback")
                     continue
 
                 # API key fallback: a rate-limit (429) or auth (401/403) failure
@@ -14233,7 +13845,7 @@ class OSIAAgent:
                     if _next_key_pos is not None:
                         print(f"[API FALLBACK] {self.provider} "
                               f"key{_next_key_pos - 1} failed "
-                              f"({self._technical_error_reason(e, status)}), "
+                              f"({technical_error_reason(e, status)}), "
                               f"trying key{_next_key_pos}")
                         continue
 
@@ -14383,6 +13995,14 @@ class OSIAAgent:
 
             # STEP 3 — execute the parsed tool calls.
             if tool_calls:
+                if local_provider and getattr(message, "tool_calls", None):
+                    # Some compatible servers omit native correlation IDs.
+                    # Those proposals still use canonical textual receipts.
+                    from osia.native_tool_feedback import completion_message
+                    try:
+                        message = completion_message(message)
+                    except ValueError:
+                        pass
                 if self.turn_context is not None:
                     log_round(self.turn_context, round_number, "tool_call_discarded_prose")
                 # Record the assistant turn. Calls that didn't arrive as
@@ -14393,7 +14013,8 @@ class OSIAAgent:
                 # never carries the same call twice (display paths strip
                 # these blocks before rendering).
                 assistant_record = "\n".join(
-                    f"<tool_call>\n{json.dumps(tc, ensure_ascii=False)}\n</tool_call>"
+                    f"<tool_call>{json.dumps(tc, ensure_ascii=False, separators=(',', ':'))}</tool_call>"
+                    if local_provider else f"<tool_call>\n{json.dumps(tc, ensure_ascii=False)}\n</tool_call>"
                     for tc in tool_calls
                 )
                 route_bound_tool_content = bool(
@@ -14431,7 +14052,6 @@ class OSIAAgent:
                 # that depended on the failed one.
                 tool_results = []
                 tool_screenshots: list[dict] = []
-                attempted_model_kwargs = {}
                 for i, tc in enumerate(tool_calls):
                     tool_name = tc.get("tool", "")
                     proposed_arguments = {
@@ -14546,15 +14166,12 @@ class OSIAAgent:
                             pass
                     try:
                         from osia.tool_contracts import (
-                            ConfirmationPolicy,
                             ExecutionOutcome,
-                            ProgressEvidencePolicy,
                             SideEffectClass,
                             ToolExecutionRecord,
                             ToolValidationError,
                             validate_tool_arguments,
                             validation_error_details,
-                            validation_error_text,
                         )
                         if isinstance(tc, _MalformedToolCall):
                             raise ToolValidationError("malformed_tool_arguments")
@@ -14652,7 +14269,6 @@ class OSIAAgent:
                                 round_number,
                             )
                         argument_repair_active = False
-                    attempted_model_kwargs = dict(kwargs)
                     strategy_decision = None
                     if (
                         self._terminality_controller is None
@@ -14861,7 +14477,6 @@ class OSIAAgent:
                             def _dispatch_validated_document_call(
                                 dispatch_kwargs,
                             ):
-                                from osia.tool_contracts import SideEffectClass
 
                                 from osia import desktop_scene as _desktop_scene
 
@@ -15111,21 +14726,6 @@ class OSIAAgent:
                         execution_record,
                         strategy_decision,
                     )
-                    if (
-                        self._continuation_reconcile_required
-                        and effective.side_effect == SideEffectClass.READ_ONLY
-                        and not execution_record.is_error
-                        and execution_record.dispatched
-                    ):
-                        active_strategy = (
-                            _execution_strategy.current_execution_strategy()
-                        )
-                        if not (
-                            active_strategy is not None
-                            and active_strategy.semantic_goal_v2_active
-                        ):
-                            self._continuation_reconcile_required = False
-                            self._continuation_reconciled = True
                     if str(execution_record.reason_code or "").startswith(
                         "permission_"
                     ):
@@ -15291,7 +14891,11 @@ class OSIAAgent:
                         outcome = execution_record.outcome
                         status = ("completed" if outcome == ExecutionOutcome.SUCCESS_VERIFIED
                                   else getattr(outcome, "value", str(outcome)))
-                        result_entry = f"{tool_name} {status}. Output follows:\n{display_text}"
+                        if len(tool_calls) == 1:
+                            result_entry = f"{tool_name} {status}. Output follows:\n{display_text}"
+                        else:
+                            # Delimit multiple results without including receipt IDs in file data.
+                            result_entry = f"Tool {tool_name} result: {status}\n{display_text}"
                     else:
                         result_entry = (
                             localized_text(
@@ -15375,23 +14979,9 @@ class OSIAAgent:
                 # attach it to this normal continuation request. Text-only or
                 # unknown-capability routes receive no image part.
                 feedback = "\n\n".join(tool_results)
-                # Final-synthesis instruction: after the tool results come
-                # back, the model must either chain another tool call or
-                # write its complete final answer — never end the turn with
-                # nothing (the "je n'ai pas réussi à formuler une réponse
-                # finale" fallback).
-                if local_provider:
-                    synthesis_instruction = (
-                        "Use this output to complete the remaining actions. If finished, answer directly."
-                    )
-                else:
-                    synthesis_instruction = localized_text(
-                        "tools_complete_instruction", self.lang,
-                    )
-                feedback_text = (
-                    f"<tool_result>\n{feedback}\n</tool_result>\n"
-                    f"{synthesis_instruction}"
-                )
+                feedback_text = f"<tool_result>\n{feedback}\n</tool_result>"
+                if not local_provider:
+                    feedback_text += "\n" + localized_text("tools_complete_instruction", self.lang)
                 from osia.claude_messages import tool_feedback
                 native_feedback = tool_feedback(message, tool_calls, tool_results, feedback_text)
                 # Before storing this turn's tool results, strip the base64
@@ -15669,6 +15259,11 @@ class OSIAAgent:
             # the user must never see in mobile, history, or TTS.
             content = strip_raw_tool_tags(content)
             content = strip_bare_tool_json(content).strip()
+            if canonical_output:
+                from osia.tool_attempts import is_internal_tool_control_text
+
+                if is_internal_tool_control_text(content):
+                    content = ""
 
             # Empty-response guard: stripping must never turn a model reply
             # into silence. Typical causes: a <think> block truncated by
@@ -15746,15 +15341,10 @@ class OSIAAgent:
                     "error_category": "connector_evidence_missing",
                     "reason_code": "selected_connector_required",
                 }
+            # JSON, Markdown, code and indentation are legitimate final text.
+            # Speech cleanup belongs exclusively to the playback boundary.
             content = self._redact_semantic_form_values(content)
-            if canonical_output:
-                content = clean_response(content)
-            if not content:
-                if self._terminality_controller is not None:
-                    time.sleep(0.5)
-                    continue
-                content = self._empty_response_fallback()
-            if on_sentence is not None and not visible_round_sentences:
+            if on_sentence is not None and not visible_round_emitted:
                 try:
                     on_sentence(content)
                 except Exception:
@@ -15780,13 +15370,24 @@ class OSIAAgent:
 
 def run_agent(
     user_input: str,
-    model: str = MODEL,
+    model: str | None = None,
     lang: str = None,
     current_conversation_id: str | None = None,
     turn_context: TurnContext | None = None,
 ) -> str:
     """Convenience function: run a single query and return the response."""
-    agent = OSIAAgent(model=model, lang=lang)
+    from osia.config import load_settings
+    from osia.models import get_local_models
+    from osia.task_router import resolve_chat_route_binding
+
+    agent = OSIAAgent(model=model or MODEL, lang=lang)
+    if not model:
+        settings = load_settings()
+        if not settings.get("selected_model") or settings.get("selected_model_provider") in {"ollama", "lmstudio"}:
+            get_local_models()
+        route = resolve_chat_route_binding(settings, MODEL, task_text=user_input)
+        agent.set_model(route["model_id"], provider=route["provider_id"])
+        agent._reasoning_override_for_turn = route["effective_reasoning"]
     return agent.run(
         user_input,
         current_conversation_id=current_conversation_id,

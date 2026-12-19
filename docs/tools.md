@@ -29,6 +29,10 @@ ToolExecutionRecord distinguishes result, is_error, typed outcome, attempts, dis
 
 ToolAttempt/ActionTruth attach exact ownership and observed outcomes to dispatched work. Unknown effects remain unknown. AGENTS.md defines fresh model requests, cancellation, stale callbacks and critical system-path protection; these rules are not duplicated in a separate per-tool matrix.
 
+Chat preserves the model's public JSON, code, indentation and Markdown. Speech formatting is applied only to playback. A valid JSON response does not trigger a retry merely because it would produce no speech.
+
+The default cloud prompt omits local paths. When a task needs a location, `get_system_info` accepts a `path` field of `desktop` or `project` and returns only that directory. With no arguments it still reports host resources. Loopback-only local models receive paths directly.
+
 ## Browser and desktop tools
 
 Managed browser tools work with tab/document identity, structured page state, element references and form operations. A click on a page selector is not an OS-pointer movement. Fresh references and typed results bind the requested operation to the observed page.

@@ -1565,25 +1565,31 @@ def folder_for_conversation(conv_id: str) -> dict | None:
         )
 
 
-def conversation_ids_in_folder(folder_id: str) -> list[str]:
-    """Return stable IDs assigned to one folder without loading histories."""
-
-    if not folder_id:
-        return []
+def folder_context_sources(conv_id: str) -> tuple:
+    """Read only the enabled project's membership and file revisions."""
+    if not conv_id:
+        return ()
     with _store_lock():
         state = _load_folder_state_unlocked()
         if state is None:
-            return []
-        memberships = state.get("memberships") or {}
-        existing_ids = {
-            str(item.get("id") or "")
-            for item in _list_conversations_unlocked(state)
-        }
-        return sorted(
-            conv_id
-            for conv_id, assigned in memberships.items()
-            if assigned == folder_id and conv_id in existing_ids
-        )
+            return ()
+        members = state["memberships"]
+        project = members.get(conv_id)
+        if not project or not any(
+            folder["id"] == project and folder["allow_folder_context"] is True
+            for folder in state["folders"]
+        ):
+            return ()
+        sources = []
+        for sibling, assigned in members.items():
+            if assigned != project or sibling == conv_id:
+                continue
+            try:
+                stamp = _summary_file_stamp(_path_for(sibling))
+            except OSError:
+                continue
+            sources.append((sibling, stamp))
+        return tuple(sorted(sources))
 
 
 def apply_folder_mutation(message: dict) -> dict:
@@ -2556,128 +2562,6 @@ def commit_message(
                 and role == "user"
                 and not _is_tool_envelope(content)):
             conv["title"] = _make_title(content)
-        _write_atomic(_path_for(conv_id), conv)
-        return _commit_receipt(
-            conv,
-            committed=True,
-            operation_id=operation_id,
-            message_id=message_id,
-        )
-
-
-def commit_durable_assistant_message(
-    conv_id: str,
-    content: str,
-    *,
-    metadata: dict,
-) -> dict | None:
-    """Append one exactly correlated durable result after intervening turns.
-
-    Ordinary assistant commits retain their strict visible-tail guard. A durable
-    run may legitimately finish after a newer turn, so this narrow path validates
-    the original accepted user/request/turn and the one-assistant invariant while
-    deliberately allowing the result to append at the current tail.
-    """
-
-    with _store_lock():
-        conv = get_conversation(conv_id)
-        if conv is None:
-            return None
-        correlation = {
-            key: value
-            for key, value in (metadata or {}).items()
-            if isinstance(key, str) and key.startswith("_")
-        }
-        message_id = str(correlation.get("_message_id") or "")
-        turn_id = str(correlation.get("_turn_id") or "")
-        request_id = str(
-            correlation.get("_request_id")
-            or correlation.get("_client_request_id")
-            or ""
-        )
-        operation_id = str(correlation.get("_operation_id") or message_id or "")
-        if not all((message_id, turn_id, request_id, operation_id)):
-            raise ValueError("durable assistant correlation is incomplete")
-        correlated_conversation = str(
-            correlation.get("_conversation_id") or conv_id
-        )
-        if correlated_conversation != conv_id:
-            raise ValueError("durable assistant conversation mismatch")
-        messages = conv.setdefault("messages", [])
-        accepted_user = None
-        for existing in messages:
-            if not isinstance(existing, dict):
-                continue
-            existing_message_id = str(existing.get("_message_id") or "")
-            existing_turn_id = str(existing.get("_turn_id") or "")
-            existing_request_id = str(
-                existing.get("_request_id")
-                or existing.get("_client_request_id")
-                or ""
-            )
-            existing_operation_id = str(
-                existing.get("_operation_id") or existing_message_id or ""
-            )
-            if existing_message_id == message_id:
-                if (
-                    existing.get("role") != "assistant"
-                    or existing_turn_id != turn_id
-                    or existing_request_id != request_id
-                    or existing_operation_id != operation_id
-                    or existing.get("content") != content
-                ):
-                    raise ValueError("message id correlation conflict")
-                enriched = False
-                for key, value in correlation.items():
-                    if key in existing:
-                        if existing[key] != value:
-                            raise ValueError("durable message metadata conflict")
-                        continue
-                    existing[key] = value
-                    enriched = True
-                if enriched:
-                    conv["updated_at"] = _now_iso()
-                    conv["revision"] = _next_revision(conv)
-                    conv["last_operation_id"] = operation_id
-                    _write_atomic(_path_for(conv_id), conv)
-                return _commit_receipt(
-                    conv,
-                    committed=enriched,
-                    operation_id=operation_id,
-                    message_id=message_id,
-                )
-            if existing_operation_id == operation_id:
-                raise ValueError("operation id correlation conflict")
-            if (
-                existing_turn_id == turn_id
-                and existing.get("role") == "assistant"
-            ):
-                raise ValueError("one correlated message per role and turn")
-            if (
-                existing_turn_id == turn_id
-                and existing_request_id == request_id
-                and existing.get("role") == "user"
-            ):
-                accepted_user = existing
-        if accepted_user is None:
-            raise ValueError("assistant message has no accepted user turn")
-        accepted_operation_id = str(
-            accepted_user.get("_operation_id")
-            or accepted_user.get("_message_id")
-            or ""
-        )
-        if accepted_operation_id == operation_id:
-            raise ValueError("assistant operation id must differ from user operation id")
-        entry = {"role": "assistant", "content": content}
-        entry.update(correlation)
-        if not _has_exact_user_cancelled_terminal(accepted_user):
-            _attach_completed_turn_images(entry, conv_id, turn_id)
-        revision = _next_revision(conv)
-        entry["_sequence"] = revision
-        messages.append(entry)
-        conv["updated_at"] = _now_iso()
-        conv["revision"] = revision
-        conv["last_operation_id"] = operation_id
         _write_atomic(_path_for(conv_id), conv)
         return _commit_receipt(
             conv,

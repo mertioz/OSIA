@@ -96,15 +96,31 @@ class ControlledRefusalPresentationTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_partial_stream_is_replaced_by_one_normal_unlocked_response(self):
+    def _bound_chat(self):
         chat = _ChatPage()
         chat.show()
         chat.set_busy(True)
-        chat.append_assistant_stream_chunk("Partial account text.")
+        binding = dict(conversation_id="conversation", request_id="request", turn_id="turn",
+                       run_id="run", provider_id="chatgpt_account", model_id="fixture", effective_reasoning="auto")
+        self.assertTrue(chat.begin_turn(binding))
+        self.assertFalse(chat.append_assistant_stream_chunk("Uncorrelated draft."))
+        return chat, binding
+
+    def _finish_animation(self, chat):
+        for _ in range(128):
+            if not chat._stream.active:
+                return
+            chat._stream._on_tick()
+        self.fail("assistant stream did not finish")
+
+    def test_partial_stream_is_replaced_by_one_normal_unlocked_response(self):
+        chat, binding = self._bound_chat()
+        chat.append_assistant_stream_chunk("Partial account text.", binding)
         chat._stream._on_tick()
         bubble = chat._stream_bubble
 
-        chat.finalize_assistant_stream(_REFUSAL)
+        self.assertTrue(chat.finalize_assistant_stream(_REFUSAL, binding))
+        self._finish_animation(chat)
         chat.set_busy(False)
         self.app.processEvents()
 
@@ -123,14 +139,13 @@ class ControlledRefusalPresentationTests(unittest.TestCase):
         chat.deleteLater()
 
     def test_real_technical_failure_keeps_error_prefix_and_visual_treatment(self):
-        chat = _ChatPage()
-        chat.show()
-        chat.set_busy(True)
-        chat.append_assistant_stream_chunk("Partial technical response.")
+        chat, binding = self._bound_chat()
+        chat.append_assistant_stream_chunk("Partial technical response.", binding)
         chat._stream._on_tick()
         bubble = chat._stream_bubble
 
-        chat.fail_assistant_stream("Error: transport failed")
+        self.assertTrue(chat.fail_assistant_stream("Error: transport failed", binding))
+        self._finish_animation(chat)
         chat.set_busy(False)
         self.app.processEvents()
 

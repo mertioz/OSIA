@@ -274,13 +274,13 @@ def _notify_mobile_conversation_changed(
     ).start()
 
 
-def _resolve_desktop_chat_route_binding(turn_directives=None, *, task_text="") -> dict[str, str]:
+def _resolve_desktop_chat_route_binding(turn_directives=None, *, task_text="", require_vision=False) -> dict[str, str]:
     from osia.agent import MODEL as DEFAULT_MODEL
     from osia.config import load_settings
     from osia.task_router import resolve_chat_route_binding
 
     return resolve_chat_route_binding(
-        load_settings(), DEFAULT_MODEL, turn_directives, task_text=task_text,
+        load_settings(), DEFAULT_MODEL, turn_directives, task_text=task_text, require_vision=require_vision,
     )
 
 
@@ -289,10 +289,11 @@ def _new_desktop_turn_meta(
     *,
     turn_directives=None,
     task_text: str = "",
+    require_vision: bool = False,
 ) -> dict:
     request_id = f"desktop_req_{uuid.uuid4().hex}"
     turn_id = f"desktop_turn_{uuid.uuid4().hex}"
-    route = _resolve_desktop_chat_route_binding(turn_directives, task_text=task_text)
+    route = _resolve_desktop_chat_route_binding(turn_directives, task_text=task_text, require_vision=require_vision)
     from osia.turn_terminality import live_process_identity
 
     _owner_alive, owner_process_identity = live_process_identity(os.getpid())
@@ -431,6 +432,10 @@ def _persist_desktop_user_turn(
         conv_id,
         turn_directives=turn_directives,
         task_text=content if use_task_hierarchy else "",
+        require_vision=any(
+            isinstance(ref, dict) and ref.get("category") == "image"
+            for ref in (metadata or {}).get("_attachments") or ()
+        ),
     )
     semantic_objective = str(content or "")[:32_000]
     user_metadata = dict(metadata or {})
@@ -1632,18 +1637,31 @@ def _shutdown_voice_runtime(
 
 # â”€â”€ Modes â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
+def OSIAAgent():
+    """Create the canonical runtime lazily, after platform and mode startup."""
+    from osia.agent import OSIAAgent as Agent
+
+    return Agent()
+
+
+def _bind_console_turn(agent, conversation_id: str) -> dict:
+    """Resolve and apply the same PC binding written to the conversation."""
+    from osia.config import load_settings
+    from osia.models import LOCAL_PROVIDERS, get_local_models
+
+    settings = load_settings()
+    if not settings.get("selected_model") or settings.get("selected_model_provider") in LOCAL_PROVIDERS:
+        get_local_models()
+    meta = _new_desktop_turn_meta(conversation_id)
+    agent.set_model(meta["model_id"], provider=meta["provider_id"])
+    agent._reasoning_override_for_turn = meta["effective_reasoning"]
+    return meta
+
+
 def text_mode():
     """Interactive text-based chat with OSIA."""
-    from osia.agent import DEFAULT_LANG, OSIAAgent
-    from osia.config import load_settings
+    from osia.agent import DEFAULT_LANG
     agent = OSIAAgent()
-    settings = load_settings()
-    selected_model = settings.get("selected_model")
-    if selected_model:
-        agent.set_model(
-            selected_model,
-            provider=settings.get("selected_model_provider") or None,
-        )
     # No conversation is auto-created â€” one is created lazily when the
     # first message is sent, so the stored list never fills with empties.
     active_conv = None
@@ -1684,9 +1702,9 @@ def text_mode():
             print(f"[New conversation: {active_conv['id']}]")
 
         prev_history_len = len(agent.messages) - 1  # skip system prompt
-        turn_meta = _new_desktop_turn_meta(active_conv["id"])
         print("\nOSIA is thinking...", flush=True)
         try:
+            turn_meta = _bind_console_turn(agent, active_conv["id"])
             response = _dispatch_after_persisted_user(
                 active_conv["id"],
                 user_input,
@@ -1717,11 +1735,10 @@ def text_mode():
 def voice_mode():
     """Single-shot voice mode: listen → agent → speak."""
     from osia import i18n
-    from osia.config import load_settings
     from osia.turn_context import localized_text, resolve_turn_context
     from osia.voice.stt import listen
     from osia.voice.tts import speak
-    from osia.agent import DEFAULT_LANG, OSIAAgent, clean_response
+    from osia.agent import DEFAULT_LANG, clean_response
 
     # No conversation is auto-created â€” one is created lazily when the
     # first spoken command arrives.
@@ -1777,13 +1794,6 @@ def voice_mode():
 
         print("🤔 Thinking...")
         turn_agent = OSIAAgent()
-        settings = load_settings()
-        selected_model = settings.get("selected_model")
-        if selected_model:
-            turn_agent.set_model(
-                selected_model,
-                provider=settings.get("selected_model_provider") or None,
-            )
         stored = conversations.get_conversation(active_conv["id"])
         history = list((stored or {}).get("messages") or [])
         turn_context = resolve_turn_context(
@@ -1792,8 +1802,8 @@ def voice_mode():
             saved_language=i18n.get_language(),
             reference=active_conv["id"],
         )
-        turn_meta = _new_desktop_turn_meta(active_conv["id"])
         try:
+            turn_meta = _bind_console_turn(turn_agent, active_conv["id"])
             response = _dispatch_after_persisted_user(
                 active_conv["id"],
                 user_text,
@@ -1811,7 +1821,6 @@ def voice_mode():
         except Exception as exc:
             print(f"[voice] turn failed: {type(exc).__name__}")
             continue
-        response = clean_response(response)
         if not _terminality_result(
             turn_agent,
             str(turn_meta.get("turn_id") or ""),
@@ -1831,7 +1840,7 @@ def voice_mode():
             print("[voice] canonical assistant persistence failed")
             continue
         print(f"[TTS] main.voice_mode: calling speak() ({len(response)} chars)", flush=True)
-        speak(response, language=turn_context.speech_language)
+        speak(clean_response(response), language=turn_context.speech_language)
         print("[TTS] main.voice_mode: speak() returned", flush=True)
 
 
@@ -1866,7 +1875,7 @@ def wake_mode(startup=None, maintenance=None):
         stop as tts_stop,
         wait_for_playback_complete,
     )
-    from osia.agent import DEFAULT_LANG, OSIAAgent, clean_response, strip_tool_artifacts
+    from osia.agent import DEFAULT_LANG, clean_response, strip_tool_artifacts
     from osia import i18n
     from osia.turn_context import (
         localized_text,
@@ -1877,7 +1886,6 @@ def wake_mode(startup=None, maintenance=None):
         add_setting_change_listener,
         load_settings,
         set_model_selection,
-        set_setting,
     )
     from osia.memory import MEMORY_FILE, add_memory_change_listener
     from osia.models import discover_models_async
@@ -1943,7 +1951,7 @@ def wake_mode(startup=None, maintenance=None):
     from osia.gui.desktop_feedback import DesktopControlFeedback
 
     try:
-        desktop_feedback = DesktopControlFeedback(app)
+        _desktop_feedback = DesktopControlFeedback(app)
     except Exception as exc:
         print(f"[OSIA] Desktop feedback unavailable ({type(exc).__name__})", flush=True)
     perf_mark("wake_mode: GUI constructed (island + popup)")
@@ -1995,24 +2003,15 @@ def wake_mode(startup=None, maintenance=None):
     popup.set_anchor(island)
     island.clicked.connect(popup.toggle)
 
-    # Agent + active conversation state. No conversation is auto-created:
-    # one is created only when the user clicks "New chat" or sends a first
-    # message, so the list can legitimately be (and stay) empty.
-    agent = OSIAAgent()
+    # Each worker reads the canonical conversation at acceptance. The GUI
+    # only needs its selection, never an idle second agent or history copy.
     active_conv = None
     selection_epoch = [0]
     pending_delete_ids: set[str] = set()
     pending_delete_contexts: dict[str, dict] = {}
 
     settings = load_settings()
-    initial_model = settings.get("selected_model")
-    initial_provider = settings.get("selected_model_provider") or None
-    if initial_model:
-        try:
-            agent.set_model(initial_model, provider=initial_provider)
-        except Exception as e:
-            print(f"[DEBUG] set_model({initial_model!r}) failed: {e}")
-    popup.set_current_model(agent.model, agent.provider)
+    popup._sync_model_selection()
 
     # WOR-44: auto-reconnect every ``enabled`` MCP connector at launch, so a
     # connector the user previously connected (its token / OAuth blob persisted)
@@ -2666,7 +2665,6 @@ def wake_mode(startup=None, maintenance=None):
         voice_response: bool,
         user_display_text: str | None = None,
         language_text: str | None = None,
-        lock_provider: bool = False,
         tts_session_id: int | None = None,
         voice_cancelled=None,
         emit_voice_state=None,
@@ -2679,15 +2677,8 @@ def wake_mode(startup=None, maintenance=None):
         sentences are streamed to TTS as they arrive.
         """
         nonlocal active_conv
-        if lock_provider:
-            # Attachment capability was preflighted against this selected path;
-            # automatic hierarchy routing must not silently swap it mid-turn.
-            turn_agent._disable_hierarchy_for_turn = True
         if voice_response and tts_session_id is None:
             tts_session_id = start_streaming_session()
-        settings = load_settings()
-        selected_model = settings.get("selected_model")
-        selected_provider = settings.get("selected_model_provider") or None
         pinned_provider = str(
             turn_meta.get("_pinned_provider_id") or ""
         ).strip().lower()
@@ -2700,42 +2691,23 @@ def wake_mode(startup=None, maintenance=None):
             (pinned_provider, pinned_model, pinned_reasoning)
         ):
             raise RuntimeError("incomplete persisted desktop Chat route")
-        if pinned_route:
-            from osia.models import PROVIDERS
-            from osia.reasoning import resolve_reasoning_option_id
-
-            if pinned_provider not in PROVIDERS:
-                raise RuntimeError("persisted desktop Chat provider unavailable")
-            turn_agent.set_model(pinned_model, provider=pinned_provider)
-            if (
-                turn_agent.provider != pinned_provider
-                or turn_agent.model != pinned_model
-            ):
-                raise RuntimeError("persisted desktop Chat route not restored")
-            if resolve_reasoning_option_id(
-                pinned_provider,
-                pinned_model,
-                settings={
-                    "default": pinned_reasoning,
-                    "providers": {},
-                    "models": {},
-                },
-            ) != pinned_reasoning:
-                raise RuntimeError("persisted desktop Chat reasoning unavailable")
-        elif selected_model and not (
-            turn_directives is not None
-            and turn_directives.model_override is not None
-        ):
-            try:
-                turn_agent.set_model(selected_model, provider=selected_provider)
-            except Exception as e:
-                print(f"[DEBUG] set_model({selected_model!r}) failed: {e}")
         if turn_directives is not None:
             from osia.slash_commands import apply_to_agent
 
             apply_to_agent(turn_agent, turn_directives)
+        has_override = turn_directives is not None and turn_directives.model_override is not None
         if pinned_route:
-            turn_agent._reasoning_override_for_turn = pinned_reasoning
+            from osia.task_router import apply_chat_route_binding
+
+            apply_chat_route_binding(
+                turn_agent, pinned_provider, pinned_model, pinned_reasoning, rebind=not has_override,
+            )
+        elif not has_override:
+            from osia.models import current_model_pair
+
+            provider, model = current_model_pair(load_settings())
+            if model:
+                turn_agent.set_model(model, provider=provider)
 
         authoritative_text = (
             language_text
@@ -3100,7 +3072,7 @@ def wake_mode(startup=None, maintenance=None):
                     session_id=tts_session_id,
                     language=turn_context.speech_language,
                 )
-        except Exception as e:
+        except Exception:
             if canonical_committed[0]:
                 if not canonical_projected[0]:
                     display = strip_tool_artifacts(reply or "")
@@ -3540,7 +3512,6 @@ def wake_mode(startup=None, maintenance=None):
         voice_response: bool,
         user_display_text: str | None = None,
         language_text: str | None = None,
-        lock_provider: bool = False,
         tts_session_id: int | None = None,
         voice_cancelled=None,
         emit_voice_state=None,
@@ -3565,7 +3536,6 @@ def wake_mode(startup=None, maintenance=None):
                 voice_response=voice_response,
                 user_display_text=user_display_text,
                 language_text=language_text,
-                lock_provider=lock_provider,
                 tts_session_id=tts_session_id,
                 voice_cancelled=voice_cancelled,
                 emit_voice_state=emit_voice_state,
@@ -4081,7 +4051,6 @@ def wake_mode(startup=None, maintenance=None):
                 voice_response=False,
                 user_display_text=display_text,
                 language_text=language_text,
-                lock_provider=attachment_turn,
                 turn_directives=turn_directives,
             )
 
@@ -4173,7 +4142,6 @@ def wake_mode(startup=None, maintenance=None):
             "action": action,
             "conv_ids": set(conv_ids),
             "active_conv": copy.deepcopy(selected) if selected else None,
-            "agent_messages": copy.deepcopy(agent.messages) if selected else None,
             "selection_epoch": selection_epoch[0],
             "snapshot": popup.conversation_snapshot(),
             "visible_ids": popup.visible_conversation_ids(),
@@ -4196,7 +4164,6 @@ def wake_mode(startup=None, maintenance=None):
                 _activate_conversation(next_conv)
             else:
                 selection_epoch[0] += 1
-                agent.reset()
                 active_conv = None
                 popup.refresh_conversations(None)
                 popup.set_messages([])
@@ -4351,10 +4318,6 @@ def wake_mode(startup=None, maintenance=None):
                     restored = copy.deepcopy(active_before)
                 if restored is not None:
                     active_conv = restored
-                    agent.reset()
-                    agent.messages = copy.deepcopy(
-                        context.get("agent_messages") or []
-                    )
                     popup.refresh_conversations(active_id)
                     popup.set_messages(restored.get("messages") or [])
             error = str(result.get("error") or "")
@@ -4408,7 +4371,6 @@ def wake_mode(startup=None, maintenance=None):
         nonlocal active_conv
         selection_epoch[0] += 1
         tts_stop()
-        agent.reset()
         active_conv = conversations.create_conversation()
         _notify_mobile_conversation_changed(
             active_conv["id"],
@@ -4426,7 +4388,6 @@ def wake_mode(startup=None, maintenance=None):
         # finalizer remains the sole owner of the Dynamic Island ready state.
         nonlocal active_conv
         selection_epoch[0] += 1
-        agent.reset()
         active_conv = conversations.create_conversation()
         _notify_mobile_conversation_changed(
             active_conv["id"],
@@ -4441,23 +4402,7 @@ def wake_mode(startup=None, maintenance=None):
         nonlocal active_conv
         selection_epoch[0] += 1
         tts_stop()
-        agent.reset()
         msgs = conv.get("messages") or []
-        # Seed the agent with history so the next turn keeps context.
-        agent.messages = [agent.messages[0]] + [
-            {
-                "role": m["role"],
-                "content": m.get("content", ""),
-                **{key: m[key] for key in ("_conversation_id", "_turn_id", "_screenshots", "_observed_image")
-                   if key in m},
-                **(
-                    {"_attachments": list(m["_attachments"])}
-                    if isinstance(m.get("_attachments"), list) else {}
-                ),
-            }
-            for m in msgs
-            if isinstance(m, dict) and m.get("role") in ("user", "assistant")
-        ]
         active_conv = conv
         popup.refresh_conversations(active_conv["id"])
         popup.set_messages(msgs)
@@ -4570,7 +4515,6 @@ def wake_mode(startup=None, maintenance=None):
             )
             if result.get("success"):
                 tts_stop()
-                agent.reset()
                 active_conv = result.get("conversation") or None
                 popup.refresh_conversations(
                     active_conv["id"] if active_conv else None
@@ -4602,7 +4546,6 @@ def wake_mode(startup=None, maintenance=None):
                     popup.discard_conversation_draft(conv_id)
                 if active_conv and active_conv.get("id") in deleted_ids:
                     tts_stop()
-                    agent.reset()
                     active_conv = None
                     popup.refresh_conversations(None)
                     popup.set_messages([])
@@ -4672,14 +4615,8 @@ def wake_mode(startup=None, maintenance=None):
     # â”€â”€ Model + settings wiring â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     def handle_model_change(model: str, provider: str):
-        try:
-            agent.set_model(model, provider=provider)
-        except Exception as e:
-            print(f"⚠️  Could not switch model: {e}")
-            return
         set_model_selection(model, provider)
         popup.set_current_model(model, provider)
-        print(f"🔄 Model changed to: {model} (provider: {agent.provider})")
 
     def handle_keys_saved(_keys):
         discover_models_async(
@@ -4706,21 +4643,25 @@ def wake_mode(startup=None, maintenance=None):
     def handle_remote_models(remote):
         popup.set_remote_models(remote)
 
+    def prepare_attachment_draft(prompt, attachments, owner_id, override=None):
+        from osia.desktop_attachments import prepare_desktop_turn
+        from osia.models import current_model_pair
+
+        items = list(attachments or ())
+        if override is not None:
+            provider, model = override.provider_id, override.model_id
+        else:
+            provider, model = current_model_pair(
+                load_settings(), require_vision=any(item.attachment_type == "image" for item in items),
+            )
+        return prepare_desktop_turn(prompt, items, provider=provider, model=model, owner_id=owner_id)
+
     def handle_submit_draft(prompt: str, attachments) -> None:
-        from osia.desktop_attachments import (
-            DesktopAttachmentError,
-            prepare_desktop_turn,
-        )
+        from osia.desktop_attachments import DesktopAttachmentError
 
         conv = _ensure_active_conversation(prompt)
         try:
-            prepared = prepare_desktop_turn(
-                prompt,
-                list(attachments or ()),
-                provider=agent.provider,
-                model=agent.model,
-                owner_id=conv["id"],
-            )
+            prepared = prepare_attachment_draft(prompt, attachments, conv["id"])
         except DesktopAttachmentError as error:
             popup.show_attachment_error(error)
             return
@@ -4735,10 +4676,7 @@ def wake_mode(startup=None, maintenance=None):
     def handle_submit_directive_draft(
         prompt: str, attachments, raw_directives,
     ) -> None:
-        from osia.desktop_attachments import (
-            DesktopAttachmentError,
-            prepare_desktop_turn,
-        )
+        from osia.desktop_attachments import DesktopAttachmentError
         from osia.slash_commands import (
             SlashDirectiveError,
             SlashTurnDirectivesV1,
@@ -4762,22 +4700,8 @@ def wake_mode(startup=None, maintenance=None):
             return
 
         if attachments:
-            provider = (
-                directives.model_override.provider_id
-                if directives.model_override is not None else agent.provider
-            )
-            model = (
-                directives.model_override.model_id
-                if directives.model_override is not None else agent.model
-            )
             try:
-                prepared = prepare_desktop_turn(
-                    prompt,
-                    list(attachments or ()),
-                    provider=provider,
-                    model=model,
-                    owner_id=conv["id"],
-                )
+                prepared = prepare_attachment_draft(prompt, attachments, conv["id"], directives.model_override)
             except DesktopAttachmentError as error:
                 popup.show_attachment_error(error)
                 return
@@ -4829,9 +4753,9 @@ def wake_mode(startup=None, maintenance=None):
     def handle_slash_information(command_id: str) -> None:
         from osia.slash_commands import informational_payload
 
-        settings = load_settings() or {}
-        provider_id = str(settings.get("selected_model_provider") or agent.provider or "")
-        model_id = str(settings.get("selected_model") or agent.model or "")
+        from osia.models import current_model_pair
+
+        provider_id, model_id = current_model_pair(load_settings())
         inventory = popup._model_inventory
         selected = next((
             item for item in inventory
@@ -4892,9 +4816,12 @@ def wake_mode(startup=None, maintenance=None):
         popup._chat.set_context_compacting(compacting)
         popup._chat.sync_context_notices(conv.get("messages") or [])
         binding = _active_chat_turn_for_conversation(conv_id).get("binding") or {}
-        selected = load_settings() or {}
-        provider = str(binding.get("provider_id") or selected.get("selected_model_provider") or agent.provider or "")
-        model = str(binding.get("model_id") or selected.get("selected_model") or agent.model or "")
+        from osia.agent import MODEL
+        from osia.models import current_model_pair
+
+        provider, model = current_model_pair(load_settings(), fallback_model=MODEL)
+        if binding.get("provider_id") and binding.get("model_id"):
+            provider, model = binding["provider_id"], binding["model_id"]
         usage = conversation_context_usage(conv_id, conversation=conv)
         if usage and (usage.get("provider"), usage.get("model")) != (provider, model):
             usage = None
@@ -4939,9 +4866,10 @@ def wake_mode(startup=None, maintenance=None):
         if conv_id in pending_compactions:
             return
         epoch = selection_epoch[0]
-        selected = load_settings() or {}
-        provider = str(selected.get("selected_model_provider") or agent.provider or "")
-        model = str(selected.get("selected_model") or agent.model or "")
+        from osia.agent import MODEL
+        from osia.models import current_model_pair
+
+        provider, model = current_model_pair(load_settings(), fallback_model=MODEL)
         pending_compactions.add(conv_id)
         refresh_context_meter()
 
@@ -5042,16 +4970,9 @@ def wake_mode(startup=None, maintenance=None):
     )
 
     # â”€â”€ Scheduled tasks + heartbeat (Bloc 5) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    # Cron tasks run on a DEDICATED agent so a scheduled run never disturbs
-    # the user's active conversation/history; the reply is spoken just like a
-    # voice command. Both background threads serialise their speech with the
-    # interactive handlers through handler_lock so audio never overlaps a turn.
+    # The scheduler gets an isolated conversation and binds its model only
+    # when a task actually runs.
     cron_agent = OSIAAgent()
-    try:
-        if initial_model:
-            cron_agent.set_model(initial_model, provider=initial_provider)
-    except Exception as e:
-        print(f"[CRON] could not preset model: {type(e).__name__}")
 
     def run_cron_task(
         task_text: str,
@@ -5059,6 +4980,8 @@ def wake_mode(startup=None, maintenance=None):
         model: dict | None = None,
         scheduled_execution: dict | None = None,
     ) -> dict:
+        from osia.agent import strip_tool_artifacts
+
         # A long interactive turn must not silently consume a one-shot timer.
         # The wait remains interruptible from either paired screen.
         while not handler_lock.acquire(timeout=0.2):
@@ -5121,7 +5044,7 @@ def wake_mode(startup=None, maintenance=None):
                 _persist_exchange(
                     conversation_id,
                     task_text,
-                    clean_response(reply or ""),
+                    strip_tool_artifacts(reply or ""),
                     getattr(cron_agent, "turn_context", None),
                 )
             else:
@@ -5140,7 +5063,7 @@ def wake_mode(startup=None, maintenance=None):
                         task_text,
                         turn_id=terminal_turn_id,
                     )
-            display = clean_response(reply or "")
+            display = strip_tool_artifacts(reply or "")
             island_lifecycle.update("cron", terminal_turn_id, "idle")
             if display:
                 if conv is not None and conversation_id:
@@ -5152,7 +5075,7 @@ def wake_mode(startup=None, maintenance=None):
                     )
                 island_lifecycle.update("cron", terminal_turn_id, "speaking")
                 speak(
-                    display,
+                    clean_response(display),
                     language=getattr(
                         getattr(cron_agent, "turn_context", None),
                         "language",
@@ -5215,17 +5138,26 @@ def wake_mode(startup=None, maintenance=None):
     cron_manager = CronManager(run_cron_task, notify_task=notify_cron_task)
     unsubscribe_cron_wake = scheduled_tasks.add_change_callback(cron_manager.wake)
     def notify_paired_settings(key: str) -> None:
-        if key in {"cron_jobs", "language", "time_format", "ui_theme", "show_capsule", "desktop_autostart_enabled"}:
+        if key in {"selected_model", "reasoning", "ai_hierarchy", "ai_hierarchy_enabled"}:
+            _notify_mobile_state_changed(_SERVER_DESKTOP_SETTINGS_URL + "?models=1", "model-settings")
+        elif key in {"cron_jobs", "language", "time_format", "ui_theme", "show_capsule", "desktop_autostart_enabled"}:
             url = _SERVER_DESKTOP_SETTINGS_URL
             if key == "desktop_autostart_enabled":
                 url += "?startup=1"
             _notify_mobile_state_changed(url, "desktop-settings")
 
-    unsubscribe_paired_settings = add_setting_change_listener(notify_paired_settings)
-    unsubscribe_paired_memory = add_memory_change_listener(
+    stop_settings_updates = add_setting_change_listener(notify_paired_settings)
+    stop_memory_updates = add_memory_change_listener(
         lambda _snapshot: _notify_mobile_state_changed(_SERVER_MEMORY_URL, "memory"),
         path=MEMORY_FILE,
     )
+
+    def unsubscribe_paired_settings() -> None:
+        try:
+            stop_settings_updates()
+        finally:
+            stop_memory_updates()
+
     def _tool_attempt_lifecycle_tick(expected_interval: float) -> None:
         try:
             from osia.tool_attempts import get_tool_attempt_coordinator
@@ -5345,7 +5277,6 @@ def wake_mode(startup=None, maintenance=None):
             cron_manager.stop,
             unsubscribe_cron_wake,
             unsubscribe_paired_settings,
-            unsubscribe_paired_memory,
             heartbeat_monitor.stop,
         ]
         if stop_manual_hotkey:

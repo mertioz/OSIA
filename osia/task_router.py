@@ -16,7 +16,7 @@ owns the task and all subsequent tool decisions for the entire turn.
 
 import re
 
-__all__ = ["classify_task", "available_hierarchy_models", "resolve_chat_route_binding", "HEAVY", "MEDIUM"]
+__all__ = ["classify_task", "available_hierarchy_models", "resolve_chat_route_binding", "apply_chat_route_binding", "HEAVY", "MEDIUM"]
 
 HEAVY = "heavy"
 MEDIUM = "medium"
@@ -183,9 +183,9 @@ def available_hierarchy_models(account_models=None, *, allow_last_listed=False) 
     ]
 
 
-def resolve_chat_route_binding(settings, default_model, turn_directives=None, *, task_text="") -> dict[str, str]:
+def resolve_chat_route_binding(settings, default_model, turn_directives=None, *, task_text="", require_vision=False) -> dict[str, str]:
     """Bind one model and its reasoning before PC or Mobile persists a turn."""
-    from osia.models import provider_for_model_cached
+    from osia.models import current_model_pair
     from osia.reasoning import resolve_reasoning_option_id
 
     model_override = getattr(turn_directives, "model_override", None)
@@ -194,10 +194,7 @@ def resolve_chat_route_binding(settings, default_model, turn_directives=None, *,
         provider = str(model_override.provider_id or "").strip().lower()
         model = str(model_override.model_id or "").strip()
     else:
-        model = str(settings.get("selected_model") or default_model).strip()
-        provider = str(settings.get("selected_model_provider") or "").strip().lower()
-        if not provider and model:
-            provider = provider_for_model_cached(model)
+        provider, model = current_model_pair(settings, fallback_model=default_model, require_vision=require_vision)
 
     if (
         task_text and settings.get("ai_hierarchy_enabled")
@@ -229,3 +226,19 @@ def resolve_chat_route_binding(settings, default_model, turn_directives=None, *,
     if not all((provider, model, reasoning)):
         raise RuntimeError("canonical Chat route binding is incomplete")
     return {"provider_id": provider, "model_id": model, "effective_reasoning": reasoning}
+
+
+def apply_chat_route_binding(agent, provider, model, reasoning, *, rebind=True) -> None:
+    """Restore the exact accepted route, independently of later preference changes."""
+    from osia.models import PROVIDERS
+    from osia.reasoning import resolve_reasoning_option_id
+
+    if provider not in PROVIDERS or not model or not reasoning:
+        raise RuntimeError("persisted Chat route is unavailable")
+    if rebind or agent.provider != provider or agent.model != model:
+        agent.set_model(model, provider=provider)
+    if agent.provider != provider or agent.model != model:
+        raise RuntimeError("persisted Chat route could not be restored")
+    if resolve_reasoning_option_id(provider, model, settings={"default": reasoning}) != reasoning:
+        raise RuntimeError("persisted Chat reasoning route is unavailable")
+    agent._reasoning_override_for_turn = reasoning

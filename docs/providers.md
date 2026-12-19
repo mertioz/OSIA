@@ -8,10 +8,11 @@ This guide identifies the executable sources for model availability and requests
 
 [osia/models.py](../osia/models.py) owns cloud discovery and documented fallback
 metadata. A successful complete response replaces a provider's previous list,
-including an empty response. Partial/corrupt pagination is not presented as a
-complete inventory. Failed or stale discovery does not turn an unverified
-static fallback into an available picker entry. `_DISCOVERY_TTL` declares the
-cache duration.
+including an empty response. A timeout, server outage or malformed page
+keeps the previous complete listing marked stale and disabled. A credential
+change or explicit access denial clears it. Static fallback rows remain
+unverified. Concurrent readers share the same refresh while the provider
+configuration stays unchanged.
 
 Credential, workspace and endpoint changes invalidate discovery. Key rotation
 uses [key_chain](../osia/utils/key_chain.py) for technical failures rather than
@@ -22,8 +23,9 @@ Desktop requests the configured cloud catalogues at startup, after key changes
 and every ten minutes. Opening the picker after a minute also starts a refresh.
 Independent providers run concurrently. A later refresh or credential change
 supersedes older results. Mobile requests a fresh PC inventory on connection
-and when its selector opens. A desktop key change also invalidates the separate
-server cache before a new catalogue is sent to connected phones.
+and when its selector opens. A recent cloud refresh can satisfy another read
+within a minute. A desktop key change invalidates the separate server cache
+before a new catalogue is sent to connected phones.
 
 ## OpenAI discovery
 
@@ -50,28 +52,49 @@ again immediately. A model found only on disk stays disabled until the server
 lists its exact ID. OSIA queries the configured servers concurrently without
 starting them or installing weights. Mobile uses the same IDs and capabilities.
 
-- [Ollama](https://github.com/ollama/ollama/blob/main/docs/api.md) supplies
-  local tags and model capabilities. OSIA caches capabilities by server, tag
-  and digest. [Running instances](https://docs.ollama.com/api/ps) supply the
-  active context length. For unloaded models OSIA checks the model parameters
-  and loopback environment, then uses a conservative estimate when only a
-  training maximum is available.
+Without a saved model, [the PC](../osia/models.py) prefers a listed
+loopback instance. It favours already loaded models, reported tool support
+and active context size. An image requires positive vision evidence. Remote
+hosts and non-local fallback endpoints require an explicit choice. If there
+is no usable listing, the legacy direct Ollama connection remains available
+on loopback. That fallback does not create an inventory entry.
+
+A saved selection, an explicitly enabled priority list and a per-turn model
+override retain their existing precedence. A per-turn override wins.
+[Chat admission](../osia/task_router.py) pins one provider, model and
+reasoning setting for the turn. Even a failed request cannot move that turn
+to another model. Technical retries can use the configured key or secondary
+endpoint of the same provider.
+
+- [Ollama](https://docs.ollama.com/api/show) supplies tags and manifest
+  capabilities. OSIA caches them by endpoint, tag and digest. A matching
+  [running instance](https://docs.ollama.com/api/ps) supplies the active
+  context length, ahead of the model's configured parameter.
 - [LM Studio](https://lmstudio.ai/docs/developer/rest/list) supplies instance
   IDs, context settings and capabilities. The compatible API determines which
-  IDs can be selected. A configured llama.cpp server can also report its
-  active window, image support and tool template for the exact loaded alias.
-- For local contexts from 4,096 through 32,768 tokens, OSIA renders shorter
-  tool signatures. Every available tool and top-level field remains visible.
-  The selected model issues calls through the usual Chat parser and full
-  schema validation. Errors include the relevant schema for correction.
-  A large attachment or many connected tools may still exceed a small window.
-  Increase the loaded context in the local server and refresh the picker.
+  IDs can be selected. A [llama.cpp server](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
+  can supply its active window and template capabilities for the exact alias.
+  Training capacity alone is never shown as the loaded context size.
+- Local windows from 2,048 to below 131,072 tokens use short signatures with
+  every available tool and top-level field. A runtime with explicit tool
+  support can use native calls when the full schemas fit comfortably.
+  Text calls and native calls share the parser, validation and execution path.
+- [Context preparation](../osia/conversation_context.py) prioritizes the
+  current user message and the latest tool exchange. Shortened text results
+  are marked partial. Token costs for local images are estimates based on
+  image dimensions. OSIA keeps the original image, owner and target checks.
+  A large upload, many connectors or long custom instructions can still
+  exceed a small window. Increase the loaded context and refresh the picker.
 
 ## PC and Mobile
 
 [osia/mobile_model_catalogue.py](../osia/mobile_model_catalogue.py) projects the
 PC-owned identity, display name, source, availability, modalities and effort
-options. Mobile does not maintain another authoritative provider/model list.
+options. A client can request `catalogue_only: true` in `get_models` to receive
+grouped provider rows once. Older clients also receive the flat `models` list.
+`current_is_default` marks a temporary PC choice. Selecting that same model
+explicitly saves it. Mobile waits for the PC snapshot before changing the
+displayed selection.
 
 ## Capability and transport locations
 
@@ -83,6 +106,7 @@ options. Mobile does not maintain another authoritative provider/model list.
 | Gemini / Groq / Mistral | Discovery in models.py, shared [model capabilities](../osia/model_capabilities.py) and [reasoning options](reasoning-capabilities.md) |
 | DeepSeek | [Canonical model and images](deepseek.md) |
 | xAI / Grok | [Grok](grok.md), separate from GroqCloud |
+| OpenRouter | [Account listing and Chat Completions](../osia/openrouter.py), with [correlated tool results](../osia/native_tool_feedback.py) |
 | Ollama and LM Studio | [Discovery](../osia/local_model_discovery.py) and [short local prompts](../osia/local_model_prompt.py) |
 
 ## Requests and provider state

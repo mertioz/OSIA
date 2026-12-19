@@ -22,7 +22,9 @@ from osia.models import (
     get_all_models,
     get_all_models_cached,
     invalidate_local_models_cache,
+    current_model_pair,
     remote_configuration_revision,
+    remote_refresh_due,
 )
 from osia.reasoning import (
     get_reasoning_options, model_reasoning_settings_key, resolve_reasoning_option_id,
@@ -95,9 +97,9 @@ def _safe_quota_windows(raw) -> list[dict]:
     return safe
 
 
-def _reasoning_metadata(provider: str, model_id: str) -> dict:
+def _reasoning_metadata(provider: str, model_id: str, reasoning=None, metadata=None) -> dict:
     options = []
-    for raw in get_reasoning_options(provider, model_id):
+    for raw in get_reasoning_options(provider, model_id, metadata=metadata):
         option_id = str(raw.get("id") or "").strip().lower()
         if not option_id:
             continue
@@ -106,7 +108,7 @@ def _reasoning_metadata(provider: str, model_id: str) -> dict:
             "label": str(raw.get("label") or option_id),
             "default": bool(raw.get("default")),
         })
-    selected = resolve_reasoning_option_id(provider, model_id)
+    selected = resolve_reasoning_option_id(provider, model_id, reasoning, catalogue_options=options)
     return {
         "supported": bool(options),
         "options": options,
@@ -114,7 +116,7 @@ def _reasoning_metadata(provider: str, model_id: str) -> dict:
     }
 
 
-def _safe_model(raw: dict, provider: str | None = None) -> dict | None:
+def _safe_model(raw: dict, provider: str | None = None, *, reasoning=None) -> dict | None:
     provider_id = str(provider or raw.get("provider") or "").strip().lower()
     model_id = str(raw.get("id") or raw.get("model") or "").strip()
     if not provider_id or not model_id:
@@ -139,7 +141,11 @@ def _safe_model(raw: dict, provider: str | None = None) -> dict | None:
         "usable": True,
         "selectable": True,
         "vision": "image" in safe_modalities,
-        "reasoning": _reasoning_metadata(provider_id, model_id),
+        **({"context_window": raw["context_window"]} if type(raw.get("context_window")) is int
+           and raw["context_window"] > 0 else {}),
+        "reasoning": _reasoning_metadata(
+            provider_id, model_id, reasoning, raw if provider_id == ACCOUNT_PROVIDER_ID else None,
+        ),
     }
 
 
@@ -208,10 +214,11 @@ def account_snapshot(
     account = status.get("account") if isinstance(status.get("account"), dict) else {}
     models = []
     seen = set()
+    reasoning = get_reasoning_settings() if status.get("models") else {}
     for raw in status.get("models") or []:
         if not isinstance(raw, dict) or raw.get("hidden"):
             continue
-        model = _safe_model(raw, ACCOUNT_PROVIDER_ID)
+        model = _safe_model(raw, ACCOUNT_PROVIDER_ID, reasoning=reasoning)
         if model is None or model["id"] in seen:
             continue
         seen.add(model["id"])
@@ -244,16 +251,14 @@ def account_snapshot(
     return snapshot
 
 
-def _mobile_model(entry: dict) -> dict:
+def _mobile_model(entry: dict, reasoning=None) -> dict:
     """Serialize one canonical inventory entry for the mobile protocol."""
     provider_id = entry["provider_id"]
     model_id = entry["model_id"]
     options = [dict(option) for option in entry.get("reasoning_options") or []]
     try:
-        selected = resolve_reasoning_option_id(provider_id, model_id)
+        selected = resolve_reasoning_option_id(provider_id, model_id, reasoning, catalogue_options=options)
     except Exception:
-        selected = "auto"
-    if not any(option.get("id") == selected for option in options):
         selected = "auto"
     modalities = list(entry.get("input_modalities") or ["text"])
     return {
@@ -269,6 +274,7 @@ def _mobile_model(entry: dict) -> dict:
         "capabilities": dict(entry.get("capabilities") or {}),
         "availability": entry.get("availability", "listed"),
         "source": entry.get("catalogue_source", entry.get("source_type", "")),
+        **({"lifecycle": "deprecated"} if entry.get("lifecycle") == "deprecated" else {}),
         "reasoning": {
             "supported": bool(options),
             "options": options,
@@ -277,7 +283,7 @@ def _mobile_model(entry: dict) -> dict:
     }
 
 
-def _provider_entry(provider_id: str, entries: list[dict]) -> dict:
+def _provider_entry(provider_id: str, entries: list[dict], reasoning: dict) -> dict:
     kind = (
         "chatgpt_account" if provider_id == ACCOUNT_PROVIDER_ID
         else "local" if provider_id in LOCAL_PROVIDERS
@@ -293,7 +299,7 @@ def _provider_entry(provider_id: str, entries: list[dict]) -> dict:
         "kind": kind,
         "available": any(entry.get("available") for entry in entries),
         "modelCount": len(entries),
-        "models": [_mobile_model(entry) for entry in entries],
+        "models": [_mobile_model(entry, reasoning) for entry in entries],
     }
 
 
@@ -341,7 +347,7 @@ def _safe_reasoning_options(raw: dict, provider_id: str, model_id: str) -> list[
             ]
     if not candidates and provider_id != ACCOUNT_PROVIDER_ID:
         try:
-            candidates = get_reasoning_options(provider_id, model_id)
+            candidates = get_reasoning_options(provider_id, model_id, metadata=raw)
         except Exception:
             candidates = []
     options = []
@@ -423,7 +429,9 @@ def _canonical_entry(raw: dict, provider_id: str, source_type: str) -> dict | No
         "capabilities": {"vision": bool(vision),
                          "tool_calls": raw.get("tool_calls") if isinstance(raw.get("tool_calls"), bool) else None,
                          "streaming": raw.get("streaming") if isinstance(raw.get("streaming"), bool) else None,
-                         "context_window": raw.get("context_window") if isinstance(raw.get("context_window"), int) else None},
+                         "context_window": (raw["context_window"] if type(raw.get("context_window")) is int
+                                            and raw["context_window"] > 0 else None)},
+        **({"lifecycle": "deprecated"} if raw.get("lifecycle") == "deprecated" else {}),
         "reasoning_options": _safe_reasoning_options(raw, provider_id, model_id),
         "stable_key": stable_model_key(provider_id, model_id),
     }
@@ -494,23 +502,15 @@ def build_model_inventory(
     return entries
 
 
-
-
-
-
-
-
-
-
 def build_catalogue(*, refresh_local: bool = True, refresh_account: bool = True,
-                    cached_only: bool = False) -> dict:
+                    cached_only: bool = False, cached_account: bool = False) -> dict:
     """Build the deterministic safe catalogue from current PC-owned state."""
     if refresh_local and not cached_only:
         invalidate_local_models_cache()
     keys = load_api_keys()
     model_reader = get_all_models_cached if cached_only else get_all_models
     raw_models = model_reader(api_keys=keys, remote_models=cached_remote_models())
-    account = account_snapshot(refresh_models=refresh_account, cached_only=cached_only)
+    account = account_snapshot(refresh_models=refresh_account, cached_only=cached_only or cached_account)
     inventory = build_model_inventory(
         raw_models,
         configured_api_providers(keys),
@@ -520,21 +520,24 @@ def build_catalogue(*, refresh_local: bool = True, refresh_account: bool = True,
     for entry in inventory:
         grouped.setdefault(entry["provider_id"], []).append(entry)
 
+    settings = load_settings()
+    reasoning = settings.get("reasoning") or {}
     providers = [
-        _provider_entry(provider_id, grouped[provider_id])
+        _provider_entry(provider_id, grouped[provider_id], reasoning)
         for provider_id in PROVIDER_ORDER
         if grouped.get(provider_id)
     ]
     flat_models = [model for provider in providers for model in provider["models"]]
-    settings = load_settings()
+    current_provider, current_model = current_model_pair(settings, models=raw_models)
     from osia.models import discovery_status
     return {
         "discovery": discovery_status(),
         "version": 1,
         "providers": providers,
         "models": flat_models,
-        "current": str(settings.get("selected_model") or ""),
-        "currentProvider": str(settings.get("selected_model_provider") or ""),
+        "current": current_model,
+        "currentIsDefault": bool(current_model and not settings.get("selected_model")),
+        "currentProvider": current_provider,
         "account": account,
         "inventory": inventory,
     }
@@ -544,10 +547,16 @@ def request_remote_refresh(callback: Callable[[], None]) -> None:
     """Coalesce provider discovery and notify listeners when the cache changes."""
     global _remote_refreshing
     with _remote_lock:
-        _remote_callbacks.append(callback)
         if _remote_refreshing:
+            _remote_callbacks.append(callback)
             return
-        _remote_refreshing = True
+        due = remote_refresh_due()
+        if due:
+            _remote_callbacks.append(callback)
+            _remote_refreshing = True
+    if not due:
+        callback()
+        return
 
     def start() -> None:
         revision = remote_configuration_revision()
@@ -579,7 +588,10 @@ def validate_and_select(provider_id: str, model_id: str) -> bool:
     model_id = str(model_id or "").strip()
     if not provider_id or not model_id:
         return False
-    catalogue = build_catalogue(refresh_local=True, refresh_account=True)
+    catalogue = build_catalogue(
+        refresh_local=provider_id in LOCAL_PROVIDERS, refresh_account=provider_id == ACCOUNT_PROVIDER_ID,
+        cached_account=provider_id != ACCOUNT_PROVIDER_ID,
+    )
     valid = any(
         model["providerId"] == provider_id and model["id"] == model_id
         and model.get("selectable", True)
@@ -601,7 +613,9 @@ def validate_and_set_reasoning(provider_id: str, model_id: str, option_id: str) 
     option_id = str(option_id or "").strip().lower()
     if not provider_id or not model_id or not option_id:
         return False
-    catalogue = build_catalogue(refresh_local=False, refresh_account=False)
+    catalogue = build_catalogue(
+        refresh_local=False, refresh_account=False, cached_only=provider_id != ACCOUNT_PROVIDER_ID,
+    )
     model = next(
         (item for item in catalogue["models"]
          if item["providerId"] == provider_id and item["id"] == model_id),

@@ -17,9 +17,11 @@ from openai import APIError, Omit, Stream
 
 def native_tools():
     from osia.tool_contracts import effective_static_tool_specs, dynamic_tool_specs
+    from osia.mcp_client.registry import native_tool_descriptions
 
+    descriptions = native_tool_descriptions()
     return [
-        {"name": spec.name, "description": spec.capability,
+        {"name": spec.name, "description": descriptions.get(spec.name) or spec.capability,
          "input_schema": deepcopy(spec.input_schema)}
         for spec in (*effective_static_tool_specs(), *dynamic_tool_specs())
         if not spec.providers or "anthropic" in spec.providers
@@ -66,7 +68,7 @@ def request_body(model, messages, *, stream=False, extra_body=None, **kwargs):
             history[-1]["content"].extend(blocks)
         else:
             history.append({"role": role, "content": blocks})
-    body = {"model": model, "messages": history, "stream": stream, "tools": native_tools()}
+    body = {"model": model, "messages": history, "stream": stream, "tools": kwargs.get("tools") or native_tools()}
     if system:
         body["system"] = system
     body.update(deepcopy(extra_body or {}))
@@ -87,6 +89,7 @@ def response_message(payload):
             name=b["name"], arguments=json.dumps(b["input"], ensure_ascii=False),
         )) for b in blocks if b.get("type") == "tool_use"],
         native_content=blocks,
+        route_bound_tool_content=True,
         public_thinking="".join(b.get("thinking", "") for b in blocks if b.get("type") == "thinking"),
         id=payload.get("id", ""),
     )
@@ -197,9 +200,9 @@ def provider_client(client, provider):
 
 def tool_feedback(message, canonical_calls, results, feedback):
     """Bind each native call to the receipts produced by canonical dispatch."""
-    if getattr(message, "openrouter_calls", None):
-        from osia.openrouter import tool_feedback as openrouter_feedback
-        return openrouter_feedback(message, canonical_calls, results, feedback)
+    if getattr(message, "completion_calls", None):
+        from osia.native_tool_feedback import completion_feedback
+        return completion_feedback(message, canonical_calls, results)
     if getattr(message, "response_output", None):
         from osia.responses_api import tool_feedback as responses_feedback
         return responses_feedback(message, canonical_calls, results)

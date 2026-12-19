@@ -39,7 +39,7 @@ from PySide6.QtCore import (
     QParallelAnimationGroup, QUrl, QProcess, QThreadPool, QTime, QDate, QLocale,
 )
 from PySide6.QtGui import (
-    QColor, QPainter, QFont, QPainterPath, QGuiApplication, QPen, QPixmap, QIcon,
+    QColor, QPainter, QPainterPath, QGuiApplication, QPen, QPixmap, QIcon,
     QTextCursor, QTextDocument, QTextOption, QImage, QBrush, QLinearGradient,
     QDesktopServices,
 )
@@ -64,7 +64,7 @@ from osia.memory import (
 )
 from osia.models import (
     LOCAL_PROVIDERS, PROVIDERS, get_all_models_cached as get_all_models,
-    provider_for_model_cached, refresh_local_models_async,
+    current_model_pair, provider_for_model_cached, refresh_local_models_async,
 )
 from osia.config import (
     load_api_keys, load_settings, set_setting, set_api_key,
@@ -3352,8 +3352,8 @@ class _ConversationsPanel(QWidget):
             return
         self._accept_polled_snapshot(conversations.conversation_snapshot())
 
-    def request_snapshot(self) -> None:
-        if not self.isVisible() or self._poll_in_flight:
+    def request_snapshot(self, *, opening=False) -> None:
+        if self._poll_in_flight or not (opening or self.isVisible()):
             return
         self._poll_in_flight = True
         if self._last_snapshot is None and self._empty_label is None:
@@ -4574,7 +4574,7 @@ class _ModelPanel(QWidget):
                     m["id"] == self._current_model
                     and provider == self._current_provider
                 ),
-                reasoning_options=m.get("reasoning_options") if is_account or is_openrouter else None,
+                reasoning_options=m.get("reasoning_options"),
             )
             if is_openrouter:
                 caps = m["capabilities"]
@@ -6066,10 +6066,6 @@ class _SettingsPanel(QWidget):
         nav_width = max(96, min(144, round(event.size().width() * 0.25)))
         if self._settings_nav.width() != nav_width:
             self._settings_nav.setFixedWidth(nav_width)
-        self._schedule_settings_detail_extent()
-
-    def showEvent(self, event) -> None:  # noqa: N802 (Qt method name)
-        super().showEvent(event)
         self._schedule_settings_detail_extent()
 
     def show_category(self, category_key: str) -> None:
@@ -7649,16 +7645,16 @@ class _SettingsPanel(QWidget):
         window_label.setToolTip(i18n.t("cron.run_window_help"))
         window_row.addWidget(window_label, 1)
         window_row.addWidget(limit_hours)
-        for field, label_key in ((start, "cron.run_window_start"), (end, "cron.run_window_end")):
-            field.setObjectName("cronTime")
-            field.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-            field.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            field.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            field.installEventFilter(self)
-            field.setDisplayFormat("h:mm AP" if timefmt.use_12h() else "HH:mm")
-            field.setAccessibleName(i18n.t(label_key))
-            field.setToolTip(i18n.t(label_key))
-            field.setKeyboardTracking(False)
+        for time_field, label_key in ((start, "cron.run_window_start"), (end, "cron.run_window_end")):
+            time_field.setObjectName("cronTime")
+            time_field.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            time_field.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            time_field.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            time_field.installEventFilter(self)
+            time_field.setDisplayFormat("h:mm AP" if timefmt.use_12h() else "HH:mm")
+            time_field.setAccessibleName(i18n.t(label_key))
+            time_field.setToolTip(i18n.t(label_key))
+            time_field.setKeyboardTracking(False)
         for widget in (start, separator, end):
             widget.setVisible(limit_hours.isChecked())
             window_row.addWidget(widget)
@@ -12594,11 +12590,12 @@ class MainPopup(QWidget):
         )
         self._chat._slash_palette.inventory_requested.connect(self._settings._probe_chatgpt_account)
         self._chat._slash_palette.inventory_requested.connect(self._request_local_models_refresh)
+        self._chat._slash_palette.inventory_requested.connect(self._refresh_remote_if_due)
         self._local_models_ready.connect(self._apply_local_models)
         self._remote_catalogue_ready.connect(self.set_remote_models)
         self._remote_catalogue_timer = QTimer(self)
         self._remote_catalogue_timer.setInterval(10 * 60 * 1000)
-        self._remote_catalogue_timer.timeout.connect(self._request_remote_catalogue)
+        self._remote_catalogue_timer.timeout.connect(self._refresh_remote_if_due)
         self._remote_catalogue_timer.start()
         self._settings.capsule_visibility_changed.connect(
             self.capsule_visibility_changed.emit
@@ -12844,6 +12841,8 @@ class MainPopup(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._request_local_models_refresh()
+        self._sync_model_selection()
         if sys.platform == "win32" and QApplication.platformName() == "windows":
             # Qt can set the DWM corner preference while showing the HWND.
             QTimer.singleShot(0, self, lambda: use_painted_window_corners(self))
@@ -13455,6 +13454,12 @@ class MainPopup(QWidget):
         self._models._rescan.setEnabled(True)
         self._settings._apply_local_models_snapshot()
         self._refresh_model_inventory()
+        self._sync_model_selection()
+
+    def _sync_model_selection(self) -> None:
+        provider, model = current_model_pair(load_settings())
+        if (model or None, provider or None) != (self._models._current_model, self._models._current_provider):
+            self.set_current_model(model or None, provider or None)
 
     # ── Internal handlers ─────────────────────────────────────────────────
 
@@ -13479,6 +13484,10 @@ class MainPopup(QWidget):
     def _switch_page(self, page_idx: int) -> None:
         if self._stack.currentIndex() == page_idx:
             return
+        if page_idx == self.PAGE_CONVS:
+            # Start the read as soon as the user requests history. The old
+            # page is still visible while we capture the transition frame.
+            self._convs.request_snapshot(opening=True)
         self._motion.settle()
         # Keep the existing instantaneous window resize: moving controls during
         # a width tween used to swallow Settings clicks (WOR-48).
@@ -13495,9 +13504,7 @@ class MainPopup(QWidget):
             if self._stack.currentIndex() == page_idx:
                 return
             self._switch_page(page_idx)
-            if page_idx == self.PAGE_CONVS:
-                self._convs.request_snapshot()
-            elif page_idx == self.PAGE_OSIA:
+            if page_idx == self.PAGE_OSIA:
                 self._osia.refresh()
 
     def _on_new_conv(self) -> None:

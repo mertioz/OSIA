@@ -791,9 +791,9 @@ def validate_live(
     if selected_model is None and directives.reasoning_override is not None:
         from osia.config import load_settings
 
-        settings = load_settings()
-        active_provider = str(settings.get("selected_model_provider") or "")
-        active_model = str(settings.get("selected_model") or "")
+        from osia.models import current_model_pair
+
+        active_provider, active_model = current_model_pair(load_settings())
         selected_model = next(
             (
                 item for item in model_availability(refresh=refresh_models)
