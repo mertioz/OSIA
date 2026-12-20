@@ -63,6 +63,21 @@ class ReleaseEntry:
 
 _RELEASES = (
     ReleaseEntry(
+        version="0.9.778", released_on="2026-12-20", public=True,
+        changes_en=(
+            "If you have not chosen a model, OSIA now prefers an available local model. Your explicit choice stays in place.",
+            "Short-context models have more room for your request, images and tool results. The model list refreshes when a local server comes back online.",
+            "GPT-6.3 Astra Persistent is available through ChatGPT Account and OpenAI. Usage details show measured tokens and cache use when supplied by the provider.",
+            "OSIA Mobile 0.9.76 follows the model and reasoning settings selected on your PC.",
+        ),
+        changes_fr=(
+            "Si vous n’avez pas choisi de modèle, OSIA privilégie un modèle local disponible. Votre choix explicite reste prioritaire.",
+            "Les modèles à contexte court gardent plus de place pour votre demande, les images et les résultats des outils. La liste se met à jour au retour d’un serveur local.",
+            "GPT-6.3 Astra Persistent est disponible via ChatGPT Account et OpenAI. Le détail de consommation indique les jetons et le cache mesurés quand le fournisseur les communique.",
+            "OSIA Mobile 0.9.76 reprend le modèle et les réglages de raisonnement sélectionnés sur le PC.",
+        ),
+    ),
+    ReleaseEntry(
         version="0.9.464", released_on="2026-12-14", public=True,
         changes_en=(
             "Search saved memories faster. Edits on your PC and phone now check for changes made on the other device before saving.",
