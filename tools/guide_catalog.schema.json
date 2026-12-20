@@ -4,10 +4,25 @@
   "title": "OSIA Guide catalog v4",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "content_version", "tracks"],
+  "required": ["schema_version", "content_version", "desktop_slides", "tracks"],
   "properties": {
     "schema_version": {"const": 4},
     "content_version": {"type": "integer", "minimum": 4},
+    "desktop_slides": {
+      "type": "object",
+      "required": ["en", "fr", "de", "es", "ja", "zh"],
+      "maxProperties": 6,
+      "additionalProperties": {
+        "type": "array", "minItems": 14, "maxItems": 14,
+        "items": {
+          "type": "object", "required": ["title", "caption"], "additionalProperties": false,
+          "properties": {
+            "title": {"type": "string", "minLength": 1},
+            "caption": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
     "tracks": {
       "type": "array",
       "minItems": 3,
