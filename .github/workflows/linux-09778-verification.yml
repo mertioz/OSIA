@@ -1,0 +1,84 @@
+name: Check OSIA 0.9.778 on Fedora
+on:
+  push:
+    branches: [codex/osia-0.9.778-linux-verification]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [fedora:44]
+    steps:
+      - name: Fetch the portable runtime from the approved Linux build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50599005550
+          name: OSIA-Linux-0.9.778-x64
+          path: ${{ runner.temp }}/release
+      - name: Validate archive and bundled runtime
+        run: |
+          cd "$RUNNER_TEMP/release/portable"
+          echo "87cb8e3fb56a434eb228c46f1afdcd5cb94b54639d1bba5ac398ba651482bb45  OSIA.tar.xz" | sha256sum -c
+          tar -xJf OSIA.tar.xz
+          cat > Dockerfile <<'DOCKER'
+          FROM ${{ matrix.distro }}
+          RUN if test -f /etc/debian_version; then \
+                apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                  xvfb xauth libegl1 libgl1 libgl1-mesa-dri libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 \
+                  libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libx11-xcb1 libnss3 libnspr4 \
+                  libgtk-3-0t64 libasound2t64 libportaudio2 libsndfile1 libdbus-glib-1-2 libxt6t64 libxss1 libxtst6 \
+                  libgbm1 libcups2t64 libgomp1 libxcomposite1 libxdamage1 libxrandr2 libdrm2 libxfixes3 fonts-dejavu-core; \
+              else \
+                dnf install -y xorg-x11-server-Xvfb xorg-x11-xauth libglvnd-glx libglvnd-egl mesa-dri-drivers \
+                  xcb-util-cursor libxkbcommon-x11 xcb-util-wm xcb-util-image xcb-util-keysyms xcb-util-renderutil \
+                  libX11-xcb nss nspr gtk3 alsa-lib portaudio libsndfile dbus-glib libXt libXScrnSaver libXtst \
+                  mesa-libgbm cups-libs libgomp libXcomposite libXdamage libXrandr libdrm libXfixes dejavu-sans-fonts; \
+              fi
+          DOCKER
+          docker build --pull -t osia-qa - < Dockerfile
+          cat > test.py <<'PY'
+          import json, os, signal, subprocess, time
+          from pathlib import Path
+          from urllib.request import urlopen
+          from playwright.sync_api import sync_playwright
+          import PySide6.QtQuick
+          os.environ['PLAYWRIGHT_BROWSERS_PATH']='/app/browsers'
+          with sync_playwright() as runtime:
+              for engine in (runtime.chromium, runtime.firefox):
+                  browser=engine.launch()
+                  page=browser.new_page()
+                  page.set_content('<title>OSIA</title>')
+                  assert page.title()=='OSIA'
+                  print(engine.name, browser.version,flush=True)
+                  browser.close()
+          log=Path('/tmp/desktop.log')
+          with log.open('wb') as stream:
+              child=subprocess.Popen(['/app/OSIA'],stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
+          try:
+              for i in range(120):
+                  if child.poll() is not None: break
+                  if 'entering app.exec()' in log.read_text(errors='replace'):
+                      try:
+                          with urlopen('http://127.0.0.1:8765/health',timeout=1) as response:
+                              state=json.load(response)
+                          if state.get('status')=='healthy' and state['runtime']['checkout_root'].startswith('/app/'):
+                              print('Desktop and server healthy')
+                              break
+                      except OSError: pass
+                  time.sleep(1)
+              else: raise RuntimeError('No healthy response')
+              assert child.poll() is None
+          finally:
+              if child.poll() is None: os.killpg(child.pid,signal.SIGTERM)
+          PY
+          docker run --rm --network none --user 1001:1001 --shm-size=1g -e HOME=/tmp/user -e PERF_DEBUG=1 \
+            -e LIBGL_ALWAYS_SOFTWARE=1 -e OSIA_REDUCED_MOTION=1 -v "$PWD/OSIA:/app:ro" -v "$PWD/test.py:/test.py:ro" \
+            osia-qa bash -ec 'mkdir -p "$HOME"; cd "$HOME"; test "$(/app/OSIA --version)" = 0.9.778
+              /app/OSIA --doctor
+              xvfb-run -a /app/python/bin/python3.12 -I -B /test.py'

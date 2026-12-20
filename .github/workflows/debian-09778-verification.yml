@@ -1,0 +1,99 @@
+name: Check OSIA 0.9.778 on Debian with separate setup and runtime checks
+on:
+  push:
+    branches: [codex/osia-0.9.778-linux-verification]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [debian:13]
+    steps:
+      - name: Fetch the portable runtime from the approved Linux build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50599005550
+          name: OSIA-Linux-0.9.778-x64
+          path: ${{ runner.temp }}/release
+      - name: Validate archive and bundled runtime
+        run: |
+          cd "$RUNNER_TEMP/release/portable"
+          echo "87cb8e3fb56a434eb228c46f1afdcd5cb94b54639d1bba5ac398ba651482bb45  OSIA.tar.xz" | sha256sum -c
+          tar -xJf OSIA.tar.xz
+      - name: Prepare Debian desktop libraries
+        timeout-minutes: 8
+        run: |
+          cd "$RUNNER_TEMP/release/portable"
+          cat > Dockerfile <<'DOCKER'
+          FROM ${{ matrix.distro }}
+          RUN apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::ForceIPv4=true update && \
+              DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::ForceIPv4=true install -y --no-install-recommends \
+                  xvfb xauth libegl1 libgl1 libgl1-mesa-dri libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 \
+                  libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libx11-xcb1 libnss3 libnspr4 \
+                  libgtk-3-0t64 libasound2t64 libportaudio2 libsndfile1 libdbus-glib-1-2 libxt6t64 libxss1 libxtst6 \
+                  libgbm1 libcups2t64 libgomp1 libxcomposite1 libxdamage1 libxrandr2 libdrm2 libxfixes3 fonts-dejavu-core dbus-x11 procps x11-utils xfonts-base xkb-data passwd
+          RUN useradd -u 1001 -m osiatest
+          DOCKER
+          docker build --progress=plain --network=host -t osia-qa - < Dockerfile
+      - name: Launch Qt and both browsers on Debian without network access
+        timeout-minutes: 6
+        run: |
+          cd "$RUNNER_TEMP/release/portable"
+          cat > test.py <<'PY'
+          import json, os, signal, subprocess, time
+          from pathlib import Path
+          from urllib.request import urlopen
+          from playwright.sync_api import sync_playwright
+          import faulthandler
+          faulthandler.dump_traceback_later(75)
+          import PySide6.QtQuick
+          print("Qt loaded",flush=True)
+          os.environ['PLAYWRIGHT_BROWSERS_PATH']='/app/browsers'
+          with sync_playwright() as runtime:
+              for engine in (runtime.chromium, runtime.firefox):
+                  print("Launching",engine.name,flush=True)
+                  browser=engine.launch(timeout=35000)
+                  page=browser.new_page()
+                  page.set_content('<title>OSIA</title>')
+                  assert page.title()=='OSIA'
+                  print(engine.name, browser.version,flush=True)
+                  browser.close()
+          faulthandler.cancel_dump_traceback_later()
+          print("Launching Desktop", flush=True)
+          log=Path('/tmp/desktop.log')
+          with log.open('wb') as stream:
+              child=subprocess.Popen(['/app/OSIA'],stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
+          try:
+              for i in range(120):
+                  if child.poll() is not None: break
+                  if 'entering app.exec()' in log.read_text(errors='replace'):
+                      try:
+                          with urlopen('http://127.0.0.1:8765/health',timeout=1) as response:
+                              state=json.load(response)
+                          if state.get('status')=='healthy' and state['runtime']['checkout_root'].startswith('/app/'):
+                              print('Desktop and server healthy')
+                              break
+                      except OSError: pass
+                  time.sleep(1)
+              else: raise RuntimeError('No healthy response')
+              assert child.poll() is None
+          finally:
+              if child.poll() is None: os.killpg(child.pid,signal.SIGTERM)
+              for line in log.read_text(errors='replace').splitlines()[-25:]:
+                  if not any(w in line.lower() for w in ('token','key','secret','password')):print(line[:180])
+          PY
+          timeout -k 15 290 docker run --rm --init --network none --user osiatest --shm-size=1g -e HOME=/home/osiatest -e PERF_DEBUG=1 \
+            -e LIBGL_ALWAYS_SOFTWARE=1 -e OSIA_REDUCED_MOTION=1 -v "$PWD/OSIA:/app:ro" -v "$PWD/test.py:/test.py:ro" \
+            osia-qa bash -exc 'cd "$HOME"; test "$(timeout 10 /app/OSIA --version)" = 0.9.778
+              timeout -k 4 45 /app/OSIA --doctor
+              Xvfb :92 -screen 0 1280x720x24 -nolisten tcp &
+              export DISPLAY=:92
+              sleep 2
+              xdpyinfo >/dev/null
+              timeout -k 4 225 dbus-run-session -- /app/python/bin/python3.12 -I -B -u /test.py'
