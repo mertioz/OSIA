@@ -882,7 +882,7 @@ class LanGatewaySession:
             ping_interval=20,
             ping_timeout=20,
         )
-        await local_ws.send(json.dumps({"type": "auth", "token": token}))
+        await local_ws.send(json.dumps({"type": "auth", "token": token, "mobile_bridge": "lan"}))
         return local_ws
 
 

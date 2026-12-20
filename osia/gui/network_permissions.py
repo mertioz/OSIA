@@ -63,7 +63,7 @@ class NetworkPermissions(QFrame):
         self.button = QPushButton()
         self.button.setObjectName("primaryBtn")
         self.button.clicked.connect(self._review)
-        self.mobile = QPushButton()
+        self.mobile = QPushButton(self)
         self.mobile.setObjectName("ghostBtn")
         self.mobile.setVisible(windows_store.is_store_install())
         self.mobile.clicked.connect(self._review_mobile)

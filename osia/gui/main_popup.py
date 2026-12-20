@@ -5892,6 +5892,8 @@ class _SettingsPanel(QWidget):
         sec_cron      = self._build_cron_section()          # Scheduled Tasks
         sec_heartbeat = self._build_heartbeat_section()     # Heartbeat
         sec_apikeys   = self._build_apikeys_section()       # API Key Fallback
+        from osia.gui.mobile_history import MobileHistorySection
+        self._mobile_history = MobileHistorySection()
         sec_mobile    = self._build_mobile_section()        # Mobile Connection
         self._network_permissions = NetworkPermissions()
         sec_startup   = self._build_startup_section()       # Autostart services
@@ -5913,7 +5915,7 @@ class _SettingsPanel(QWidget):
             ("settings.cat.wake",     [sec_wake]),
             ("settings.cat.memory",   [sec_memory]),
             ("settings.cat.mcp",      [sec_mcp]),
-            ("settings.cat.mobile",   [sec_mobile, sec_startup]),
+            ("settings.cat.mobile",   [sec_mobile, sec_startup, self._mobile_history]),
             ("settings.cat.permissions", [self._network_permissions]),
             ("settings.cat.advanced", [sec_cron, sec_heartbeat]),
             *(([("settings.cat.updates", [sec_updates])]) if sec_updates is not None else []),
@@ -5978,6 +5980,7 @@ class _SettingsPanel(QWidget):
         self._startup_timer = QTimer(self)
         self._startup_timer.setInterval(5000)
         self._startup_timer.timeout.connect(self._refresh_startup_status)
+        self._startup_timer.timeout.connect(self._mobile_history.check_presence)
 
         # WOR-44 — poll live MCP per-server status (a cheap in-memory snapshot
         # from the manager) while the settings panel is visible, so a pill flips
@@ -7636,9 +7639,11 @@ class _SettingsPanel(QWidget):
         limit_hours.setToolTip(i18n.t("cron.run_window_help"))
         start_time = QTime.fromString(str(window.get("start") or ""), "HH:mm")
         end_time = QTime.fromString(str(window.get("end") or ""), "HH:mm")
-        start = QTimeEdit(start_time if start_time.isValid() else QTime(9, 0))
-        end = QTimeEdit(end_time if end_time.isValid() else QTime(18, 0))
-        separator = QLabel("–")
+        # The layout is still detached when visibility is set below. Give
+        # these controls a parent now so Qt never shows them as windows.
+        start = QTimeEdit(start_time if start_time.isValid() else QTime(9, 0), row)
+        end = QTimeEdit(end_time if end_time.isValid() else QTime(18, 0), row)
+        separator = QLabel("–", row)
         window_label = QLabel(i18n.t("cron.run_window"))
         window_label.setObjectName("fieldLabel")
         window_label.setWordWrap(True)
@@ -11498,6 +11503,7 @@ class _SettingsPanel(QWidget):
 
     def _on_regenerate_token(self) -> None:
         self._mobile_token = regenerate_mobile_token()
+        self._mobile_history.refresh()
         self._update_token_mask()
         # The server caches the token at import, so restart it now to pick up
         # the new value immediately. The phone still needs to re-pair — see the
@@ -11515,6 +11521,7 @@ class _SettingsPanel(QWidget):
 
     def _retranslate_sections(self) -> None:
         self._network_permissions.retranslate()
+        self._mobile_history.retranslate()
         self._settings_title.setText(i18n.t("settings.title"))
         self._theme_title.setText(i18n.t("theme.section"))
         self._theme_sub.setText(i18n.t("theme.section_sub"))

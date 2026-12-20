@@ -63,6 +63,21 @@ class ReleaseEntry:
 
 _RELEASES = (
     ReleaseEntry(
+        version="0.9.781", released_on="2026-12-20", public=True,
+        changes_en=(
+            "Small temporary windows no longer flash when OSIA loads scheduled hours or opens Settings.",
+            "The Desktop guide now starts with local models. Learn how OSIA finds Ollama and LM Studio models and how to select one.",
+            "Open Settings → Connection / Mobile → History to see current and past connections. The history stays on your PC.",
+            "OSIA Mobile 0.9.77 goes straight to pairing or Chat after the required setup steps.",
+        ),
+        changes_fr=(
+            "Les petites fenêtres parasites ne s’affichent plus au chargement des horaires des tâches ou à l’ouverture des paramètres.",
+            "Le guide Desktop commence par les modèles locaux. Découvrez comment OSIA détecte les modèles Ollama et LM Studio et comment en choisir un.",
+            "Dans Paramètres → Connexion / Mobile → Historique, consultez les connexions actives et passées. L’historique reste sur votre PC.",
+            "Après la configuration initiale, OSIA Mobile 0.9.77 ouvre directement l’association ou le Chat.",
+        ),
+    ),
+    ReleaseEntry(
         version="0.9.778", released_on="2026-12-20", public=True,
         changes_en=(
             "If you have not chosen a model, OSIA now prefers an available local model. Your explicit choice stays in place.",

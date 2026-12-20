@@ -111,6 +111,7 @@ from osia.attachments import (
 )
 from osia.chat_screenshots import message_screenshots, normalize_screenshots, screenshot_preview
 from osia.config import CONFIG_DIR as _CONFIG_DIR, ensure_mobile_token
+from osia.mobile_history import ConnectionHistory, TRANSPORTS
 from osia.document_progress import document_progress_scope
 from osia.runtime import (
     application_dir as _runtime_application_dir,
@@ -313,6 +314,7 @@ def load_or_create_token() -> str:
 
 
 MOBILE_TOKEN = load_or_create_token()
+_MOBILE_HISTORY = ConnectionHistory()
 _MOBILE_SERVER_ID = hashlib.sha256(
     ("osia-permission-server-v1\0" + MOBILE_TOKEN).encode("utf-8")
 ).hexdigest()
@@ -7422,6 +7424,31 @@ async def websocket_endpoint(ws: WebSocket):
     # when the device does not present a bound mobile identity yet.
     connection_id = "mobile-connection:" + secrets.token_urlsafe(24)
     mobile_device_id = ""
+    mobile_since = 0
+    mobile_bridge = ""
+    history_started = False
+    history_identified = False
+    history_close: asyncio.Task | None = None
+
+    async def _record_mobile_presence(frame):
+        nonlocal history_started, history_identified
+        if history_close or history_identified or (history_started and not mobile_device_id):
+            return
+        history_started = True
+        history_identified = bool(mobile_device_id)
+        try:
+            await asyncio.to_thread(
+                _MOBILE_HISTORY.connected, out, mobile_device_id,
+                frame.get("device_profile"), mobile_bridge, mobile_since,
+            )
+        except (OSError, ValueError, TypeError, RecursionError):
+            # A local history failure must never affect the transport.
+            pass
+
+    def _end_mobile_presence():
+        nonlocal history_close
+        if history_started and history_close is None:
+            history_close = asyncio.create_task(asyncio.to_thread(_MOBILE_HISTORY.disconnected, out))
 
     def _bind_mobile_device(value) -> bool:
         nonlocal mobile_device_id
@@ -8344,6 +8371,8 @@ async def websocket_endpoint(ws: WebSocket):
     receive_task = asyncio.current_task()
 
     def _writer_owner_exited(_task) -> None:
+        if out._closed:
+            _end_mobile_presence()
         # A dead writer can otherwise leave dispatch parked before acceptance
         # even though the transport has already closed (e.g. a failed PONG).
         # Accepted workers retain their independent canonical ownership.
@@ -8424,6 +8453,14 @@ async def websocket_endpoint(ws: WebSocket):
                     # funnel and the historically delicate auth handshake stays
                     # byte-for-byte as before.
                     await ws.send_json({"type": "status", "content": "done"})
+                    if not mobile_since:
+                        mobile_since = int(time.time())
+                        # Only trusted local adapters know the transport. Their
+                        # loopback auth precedes the peer's application commit.
+                        bridge = msg.get("mobile_bridge")
+                        peer = getattr(getattr(ws, "client", None), "host", "")
+                        if peer in ("127.0.0.1", "::1") and bridge in TRANSPORTS:
+                            mobile_bridge = bridge
                     print("[WS] auth OK, sending: status/done")
                     try:
                         snapshot = await asyncio.to_thread(conversations.conversation_snapshot)
@@ -8473,6 +8510,8 @@ async def websocket_endpoint(ws: WebSocket):
                         if replay_frame.get("stream_id") in resume_streams:
                             await out.send_durable_replay(replay_frame)
                     await out.activate_durable_delivery()
+                    if not mobile_bridge and not history_started and not out._closed:
+                        await _record_mobile_presence(msg)
                     print("[OSIA Server] Mobile client authenticated.")
                     # Start the live system-metrics push for this client. The
                     # loop self-gates on heartbeat_enabled; guard against a
@@ -8501,6 +8540,11 @@ async def websocket_endpoint(ws: WebSocket):
                 await ws.send_json({"type": "status", "content": "error"})
                 await ws.close(code=4001, reason="Not authenticated")
                 return
+
+            # A standby bridge is not a connected phone. Only committed
+            # application traffic can reach this point through an adapter.
+            if mobile_bridge and not history_started and msg_type != "get_document_status":
+                await _record_mobile_presence(msg)
 
             if msg_type == "event_ack":
                 stream_id = str(msg.get("stream_id") or "")
@@ -8652,6 +8696,7 @@ async def websocket_endpoint(ws: WebSocket):
                     continue
                 if not _bind_mobile_device(msg.get("device_id")):
                     continue
+                await _record_mobile_presence(msg)
                 requested = msg.get("scopes")
                 if not isinstance(requested, list) or len(requested) > 8:
                     continue
@@ -11392,6 +11437,7 @@ async def websocket_endpoint(ws: WebSocket):
             pass
     finally:
         authenticated = False
+        _end_mobile_presence()
         pending_settings_reads = list(socket_response_tasks)
         for task in pending_settings_reads:
             task.cancel()
@@ -11419,6 +11465,11 @@ async def websocket_endpoint(ws: WebSocket):
         # Drop this client from the broadcast registry (WOR-10). discard() is
         # a no-op if it was never added (e.g. auth failed).
         _WS_CLIENTS.discard(out)
+        if history_close is not None:
+            try:
+                await asyncio.shield(history_close)
+            except (OSError, ValueError, TypeError, RecursionError):
+                pass
         for unsubscribe in (
             unsubscribe_api_key_changes,
             unsubscribe_setting_changes,

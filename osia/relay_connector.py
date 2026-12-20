@@ -887,7 +887,7 @@ class RelayBridge:
                 ping_interval=20,
                 ping_timeout=20,
             )
-            await local_ws.send(json.dumps({"type": "auth", "token": self.token}))
+            await local_ws.send(json.dumps({"type": "auth", "token": self.token, "mobile_bridge": "relay"}))
             self._local_ws = local_ws
             self._application_transport_lease = lease
             if start_reader:

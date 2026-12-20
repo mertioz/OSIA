@@ -17,6 +17,7 @@ osia/wake_training/synthetic/
 !.env.*.example
 build_osia.py
 config/mobile_token.txt
+config/mobile_connections.json
 config/settings.json
 config/settings.json.lock
 config/.settings.json.*.tmp

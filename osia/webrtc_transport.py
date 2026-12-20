@@ -200,7 +200,7 @@ async def _default_connect_local(token: str):
         ping_interval=20,
         ping_timeout=20,
     )
-    await local_ws.send(json.dumps({"type": "auth", "token": token}))
+    await local_ws.send(json.dumps({"type": "auth", "token": token, "mobile_bridge": "webrtc"}))
     return local_ws
 
 

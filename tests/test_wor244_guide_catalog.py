@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import subprocess
 import sys
@@ -23,7 +22,6 @@ from osia.guide_catalog import (
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG_PATH = ROOT / "assets" / "guide" / "catalog.v4.json"
 SCHEMA_PATH = ROOT / "tools" / "guide_catalog.schema.json"
-MOBILE_ROOT = ROOT.parent / "osia-mobile"
 
 
 def _catalog_text(slide, language: str) -> str:
@@ -39,6 +37,12 @@ def test_catalog_matches_schema_order_localization_and_accessibility_contract():
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     Draft202012Validator(schema).validate(raw)
 
+    from osia.desktop_guide import SLIDES
+    assert raw["desktop_slides"] == {
+        lang: [{"title": title, "caption": caption} for title, caption in values]
+        for lang, values in SLIDES.items()
+    }
+    assert not any("platform_variants" in slide for t in raw["tracks"] for slide in t["slides"])
     catalog = load_catalog()
     assert catalog.schema_version == catalog.content_version == 4
     assert [track.id for track in catalog.tracks] == [
@@ -67,7 +71,7 @@ def test_catalog_matches_schema_order_localization_and_accessibility_contract():
             assert localized(slide.visual.alt, "fr")
 
 
-def test_catalog_preserves_audited_source_copy_and_only_corrects_settings_facts():
+def test_catalog_preserves_source_copy_and_describes_current_settings():
     from osia.guide_content import LESSONS
     from tools.build_guide_catalog import _sentences
 
@@ -93,13 +97,10 @@ def test_catalog_preserves_audited_source_copy_and_only_corrects_settings_facts(
         for slide in load_catalog().slides
         if "settings" in slide.id or slide.id == "essential.pc-settings-map"
     )
-    assert "eleven real categories" in settings
-    # WOR-301: no permission/Full-Access toggle survives in the guide.
-    assert "Permissions" not in settings
-    assert "Full Access" not in settings
-    assert "always full-access" in settings
-    assert "only system-critical destruction is blocked" in settings
-    assert "ten real categories" not in settings
+    assert "Connection / Mobile" in settings
+    assert "Full Access" not in settings and "Execution —" not in settings
+    assert "real categories" not in settings
+    assert "local" in settings.lower()
     assert not any(
         token in slide.id
         for slide in load_catalog().slides
@@ -107,12 +108,9 @@ def test_catalog_preserves_audited_source_copy_and_only_corrects_settings_facts(
     )
 
 
-def test_platform_variants_assets_and_legacy_migrations_are_deterministic():
+def test_desktop_assets_and_legacy_migrations_are_deterministic():
     pc = slide_by_id("essential.pairing-token", "pc")
-    mobile = slide_by_id("essential.pairing-token", "mobile")
-    assert pc is not None and mobile is not None
     assert pc.visual.asset == "onboarding/settings-mobile-pairing.png"
-    assert mobile.visual.asset == "assets/guide/pc-pairing.png"
     assert [slide.visual.kind for slide in load_catalog().slides].count("screenshot") == 1
 
     assert resolve_slide_id("advanced.voice-tts-stt") == "mastery.voice-tts"
@@ -135,9 +133,3 @@ def test_platform_variants_assets_and_legacy_migrations_are_deterministic():
     )
     assert result.returncode == 0, result.stderr or result.stdout
     assert "counts=17,46,43" in result.stdout
-
-    mobile_catalog = MOBILE_ROOT / "assets" / "guide" / "catalog.v4.json"
-    if mobile_catalog.is_file():
-        assert mobile_catalog.read_bytes() == CATALOG_PATH.read_bytes()
-        digest = hashlib.sha256(CATALOG_PATH.read_bytes()).hexdigest()
-        assert f"guide_catalog_sha256={digest}" in result.stdout

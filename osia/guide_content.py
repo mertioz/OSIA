@@ -90,8 +90,8 @@ _ORIGINAL_LESSONS = (
         order=1,
         title={"en": "What OSIA is", "fr": "Qu’est-ce qu’OSIA ?"},
         intro={
-            "en": "OSIA is an assistant that runs primarily on your computer. You can talk to it from the PC interface or from OSIA Mobile.",
-            "fr": "OSIA est un assistant qui fonctionne principalement sur votre ordinateur. Vous pouvez lui parler depuis l’interface PC ou OSIA Mobile.",
+            "en": "OSIA works from your PC, including when you use OSIA Mobile. With Local First, a suitable model on the PC can answer without sending prompts to a cloud model.",
+            "fr": "OSIA fonctionne sur votre PC, même depuis OSIA Mobile. Avec Local First, un modèle adapté sur le PC peut répondre sans transmettre vos demandes à un modèle en ligne.",
         },
         paragraphs=(
             {
@@ -119,31 +119,31 @@ _ORIGINAL_LESSONS = (
         order=2,
         title={"en": "How OSIA can answer", "fr": "Comment OSIA peut répondre"},
         intro={
-            "en": "OSIA needs one AI connection method before it can prepare useful answers.",
-            "fr": "OSIA a besoin d’une méthode de connexion à une IA pour préparer des réponses utiles.",
+            "en": "Start with a local chat model if your computer can run one. An explicit choice takes priority over automatic local selection.",
+            "fr": "Commencez par un modèle de discussion local si votre ordinateur le permet. Votre choix explicite prime sur la sélection locale automatique.",
         },
         paragraphs=(
             {
-                "en": "The first path is a ChatGPT Account connection. OSIA uses its managed account integration and keeps that selection separate from API providers.",
-                "fr": "La première possibilité est de connecter un compte ChatGPT. OSIA utilise son intégration de compte gérée et conserve ce choix séparé des fournisseurs API.",
+                "en": "Install Ollama or LM Studio, download a chat model there and start the local server. OSIA detects supported local environments and discovers their models automatically. In Models, open the provider and click Use on an available model.",
+                "fr": "Installez Ollama ou LM Studio, téléchargez un modèle de discussion et lancez le serveur local. OSIA détecte automatiquement les environnements compatibles et leurs modèles. Dans Modèles, ouvrez le fournisseur et cliquez sur Utiliser pour un modèle disponible.",
             },
             {
-                "en": "The second path is an API key from a provider such as Anthropic, OpenAI, Google, DeepSeek, xAI, Groq or Mistral. A local Ollama model can also be selected when it is installed.",
-                "fr": "La seconde possibilité est une clé API d’un fournisseur comme Anthropic, OpenAI, Google, DeepSeek, xAI, Groq ou Mistral. Un modèle Ollama local peut aussi être sélectionné s’il est installé.",
+                "en": "A model found on disk may still need its server or a load step. Start the server, load the model if needed and click Refresh local. Local inference can work offline when the tools and data you need are also local.",
+                "fr": "Un modèle trouvé sur le disque peut nécessiter un serveur actif ou un chargement. Lancez le serveur, chargez le modèle si nécessaire et cliquez sur Actualiser en local. Le fonctionnement hors ligne dépend aussi des outils et des données utilisés.",
             },
             {
-                "en": "You do not normally need both paths. Availability, price, limits and data handling depend on the account, provider and model you choose; OSIA does not make them free or unlimited.",
-                "fr": "Vous n’avez généralement pas besoin des deux. La disponibilité, le prix, les limites et le traitement des données dépendent du compte, du fournisseur et du modèle choisis ; OSIA ne les rend ni gratuits ni illimités.",
+                "en": "For additional models, connect a ChatGPT Account through Codex or save an API key in Settings → Models. Catalogs refresh automatically where the configured provider supports discovery. Online requests may share data with that service and incur fees.",
+                "fr": "Pour compléter ce choix, connectez un compte ChatGPT via Codex ou enregistrez une clé API dans Paramètres → Modèles. Les catalogues se mettent à jour automatiquement si le fournisseur configuré le permet. Les services en ligne peuvent recevoir des données et facturer leur utilisation.",
             },
         ),
         example_title={"en": "Simple decision", "fr": "Choix simple"},
         example={
-            "en": "If you want to use your connected ChatGPT account, choose that route. If you received a provider API key, save it and select one of that provider’s models.",
-            "fr": "Pour utiliser votre compte ChatGPT connecté, choisissez cette méthode. Si vous avez reçu une clé API, enregistrez-la puis sélectionnez un modèle de ce fournisseur.",
+            "en": "Try asking your local model to summarize a short paragraph. If your PC lacks memory, choose a smaller model or connect an online provider.",
+            "fr": "Demandez à votre modèle local de résumer un court paragraphe. Si la mémoire du PC manque, choisissez un modèle plus petit ou un fournisseur en ligne.",
         },
         remember={
-            "en": "Configure one working AI method first. You can add or change methods later in Settings → Models.",
-            "fr": "Configurez d’abord une méthode IA fonctionnelle. Vous pourrez la modifier plus tard dans Réglages → Modèles.",
+            "en": "The sparkle opens model selection. The gear opens Settings for configuring services.",
+            "fr": "L’étoile ouvre le choix du modèle. La roue dentée ouvre les paramètres des services.",
         },
     ),
     GuideLesson(
@@ -152,13 +152,13 @@ _ORIGINAL_LESSONS = (
         order=3,
         title={"en": "Connect a ChatGPT Account", "fr": "Connecter un compte ChatGPT"},
         intro={
-            "en": "Open Settings → Models, then choose ChatGPT Account in the provider selector.",
-            "fr": "Ouvrez Réglages → Modèles, puis choisissez Compte ChatGPT dans la liste des fournisseurs.",
+            "en": "To add a cloud option, open Settings → Models and select ChatGPT.",
+            "fr": "Pour ajouter un service en ligne, ouvrez Paramètres → Modèles et sélectionnez ChatGPT.",
         },
         paragraphs=(
             {
-                "en": "Select Connect and follow the displayed sign-in instructions. Authentication happens through OSIA’s isolated managed account flow; the guide never opens it for you.",
-                "fr": "Sélectionnez Connecter et suivez les instructions affichées. L’authentification utilise le flux de compte géré et isolé d’OSIA ; le guide ne l’ouvre jamais à votre place.",
+                "en": "Click Connect with ChatGPT and complete the Codex sign-in in your browser.",
+                "fr": "Cliquez sur Se connecter avec ChatGPT et terminez la connexion Codex dans le navigateur.",
             },
             {
                 "en": "A check mark and Connected status confirm that the account is ready. The page may also show the selected account model and sanitized usage information.",
@@ -241,16 +241,16 @@ _ORIGINAL_LESSONS = (
         },
         paragraphs=(
             {
-                "en": "Install or open OSIA Mobile. On the PC, open Settings → Connection / Mobile and reveal the pairing token only when you are ready to enter it on your phone.",
-                "fr": "Installez ou ouvrez OSIA Mobile. Sur le PC, ouvrez Réglages → Connexion / Mobile et n’affichez le jeton que lorsque vous êtes prêt à le saisir sur le téléphone.",
+                "en": "On the PC, open Settings → Connection / Mobile. Show the QR code only when ready to scan it in OSIA Mobile.",
+                "fr": "Sur le PC, ouvrez Paramètres → Connexion / Mobile. Affichez le QR code au moment de le scanner dans OSIA Mobile.",
             },
             {
-                "en": "Enter the token exactly, then complete the pairing screen. The phone uses token-derived proofs and encrypted handshakes to find and authenticate the PC; the raw token is not published to the public relay.",
-                "fr": "Saisissez exactement le jeton, puis terminez l’association. Le téléphone utilise des preuves dérivées du jeton et des échanges chiffrés pour trouver et authentifier le PC ; le jeton brut n’est pas publié au relais public.",
+                "en": "You can also enter the pairing token by hand. Keep the token and QR code private.",
+                "fr": "Vous pouvez aussi saisir le jeton d’association à la main. Gardez le jeton et le QR code confidentiels.",
             },
             {
-                "en": "A connected badge in the mobile app confirms success. Regenerating the PC token invalidates the old one, so every phone must pair again.",
-                "fr": "Un badge Connecté dans l’application mobile confirme la réussite. Régénérer le jeton PC invalide l’ancien ; chaque téléphone doit alors être associé de nouveau.",
+                "en": "History shows live and previous authenticated connections. Regenerating the token requires pairing again.",
+                "fr": "L’historique présente les connexions authentifiées actives et passées. Après régénération du jeton, il faut refaire l’association.",
             },
         ),
         example_title={"en": "Pairing procedure", "fr": "Procédure d’association"},
@@ -278,17 +278,17 @@ _ORIGINAL_LESSONS = (
         order=6,
         title={"en": "Understand the OSIA menu", "fr": "Comprendre le menu OSIA"},
         intro={
-            "en": "Settings is organized into ten real categories. Each one has a specific purpose.",
-            "fr": "Les réglages sont organisés en dix catégories réelles. Chacune a un rôle précis.",
+            "en": "Use Settings to configure OSIA. Open Models from the bottom bar to choose the model that will answer.",
+            "fr": "Utilisez les paramètres pour configurer OSIA. Ouvrez Modèles dans la barre du bas pour choisir le modèle qui répondra.",
         },
         paragraphs=(
             {
-                "en": "General — language, appearance, capsule, startup, Restart/Close OSIA and this guide.\nModels — ChatGPT Account, providers, API keys, models and fallback hierarchy.\nVoice — spoken output (TTS) and microphone transcription (STT).\nWake word — listening for “OSIA” and its optional greeting.\nMemory — review and control long-term local memory.",
-                "fr": "Général — langue, apparence, capsule, démarrage, Redémarrer/Fermer OSIA et ce guide.\nModèles — Compte ChatGPT, fournisseurs, clés API, modèles et hiérarchie de secours.\nVoix — sortie parlée (TTS) et transcription du micro (STT).\nMot d’activation — écoute de « OSIA » et message d’accueil facultatif.\nMémoire — consultation et contrôle de la mémoire locale durable.",
+                "en": "General — language, theme, capsule and guide.\nModels — local services, ChatGPT Account, Claude API and other providers.\nVoice — speech output and transcription.\nWake word — voice activation settings.\nMemory — saved facts.",
+                "fr": "Général — langue, thème, capsule et guide.\nModèles — services locaux, compte ChatGPT, Claude API et autres fournisseurs.\nVoix — lecture et transcription.\nMot d’activation — réglages vocaux.\nMémoire — souvenirs enregistrés.",
             },
             {
-                "en": "MCP / Connectors — optional external tool connections and write-safety choices.\nConnection / Mobile — phone pairing and owned server startup.\nAdvanced — scheduled tasks and PC health monitoring.\nUpdates — versions, changes and update status.\nLegal — versions, privacy and legal information.",
-                "fr": "MCP / Connecteurs — connexions facultatives à des outils externes et sécurité des écritures.\nConnexion / Mobile — association du téléphone et démarrage du serveur.\nAvancé — tâches planifiées et surveillance du PC.\nMises à jour — versions, changements et état des mises à jour.\nLégal — versions, confidentialité et informations légales.",
+                "en": "MCP / Connectors — optional services.\nConnection / Mobile — pairing, server startup and history.\nNetwork permissions — operating system settings.\nAdvanced — scheduled tasks and monitoring.\nUpdates — version and availability where supported.\nLegal and donations — policies and support.",
+                "fr": "MCP / Connecteurs — services facultatifs.\nConnexion / Mobile — association, démarrage du serveur et historique.\nAutorisations réseau — réglages système.\nAvancé — tâches planifiées et suivi.\nMises à jour — version et disponibilité selon la plateforme.\nInformations légales et dons — règles et soutien.",
             },
             {
                 "en": "The bottom navigation also opens Conversations, Models, Settings, and OSIA personality/skills. Every request starts and finishes in Chat; durable actions do not open a second mode. Features that are disabled or unavailable remain visibly unavailable; the guide does not activate them.",
@@ -358,16 +358,16 @@ _ORIGINAL_LESSONS = (
         },
         paragraphs=(
             {
-                "en": "Make sure one AI method works: either a connected ChatGPT Account, a saved provider API key and selected model, or an installed local Ollama model.",
-                "fr": "Vérifiez qu’une méthode IA fonctionne : compte ChatGPT connecté, clé API enregistrée avec un modèle choisi, ou modèle Ollama local installé.",
+                "en": "Check that your local model answers. If needed, a connected ChatGPT Account or an API provider can complement it.",
+                "fr": "Vérifiez que le modèle local répond. Un compte ChatGPT connecté ou un fournisseur API peut compléter votre choix.",
             },
             {
                 "en": "Phone pairing is optional. On the PC you can type; with microphone access and working voice settings you can also speak. Every choice can be changed later in Settings.",
                 "fr": "L’association du téléphone est facultative. Sur le PC, vous pouvez écrire ; avec l’autorisation du micro et des réglages vocaux fonctionnels, vous pouvez aussi parler. Tous les choix restent modifiables dans les réglages.",
             },
             {
-                "en": "The Master OSIA category remains available offline whenever you want deeper explanations of connections, voice, providers, models, memory, skills, automation and safety.",
-                "fr": "La catégorie Maîtriser OSIA reste disponible hors ligne pour approfondir les connexions, la voix, les fournisseurs, les modèles, la mémoire, les compétences, l’automatisation et la sécurité.",
+                "en": "Reopen the illustrated guide in General to revisit model discovery, voice and optional integrations.",
+                "fr": "Rouvrez le guide illustré dans Général pour revoir la détection des modèles, la voix et les intégrations facultatives.",
             },
         ),
         example_title={"en": "Ready checklist", "fr": "Liste de départ"},
@@ -483,8 +483,8 @@ _ORIGINAL_LESSONS = (
         },
         paragraphs=(
             {
-                "en": "ChatGPT Account is a separate managed connection. It does not reuse an OpenAI API key and is never silently preferred. API providers are Anthropic, OpenAI, DeepSeek, Google, xAI, Groq and Mistral; Ollama is local and keyless.",
-                "fr": "Le Compte ChatGPT est une connexion gérée séparée. Il ne réutilise pas une clé API OpenAI et n’est jamais privilégié silencieusement. Les fournisseurs API sont Anthropic, OpenAI, DeepSeek, Google, xAI, Groq et Mistral ; Ollama est local et sans clé.",
+                "en": "OSIA checks Ollama and LM Studio for local models. The ChatGPT Account connection uses Codex. Additional API providers include Anthropic (Claude API), OpenAI, DeepSeek, Google, xAI, Groq, OpenRouter and Mistral.",
+                "fr": "OSIA recherche les modèles locaux dans Ollama et LM Studio. Le compte ChatGPT passe par Codex. Les fournisseurs API incluent Anthropic (Claude API), OpenAI, DeepSeek, Google, xAI, Groq, OpenRouter et Mistral.",
             },
             {
                 "en": "Within one API provider, OSIA uses the ordered saved key chain. The first configured key is primary. On the main chat path, 429/401/403 can advance to the next key before any model switch; shared provider call sites rotate only for technical failures, not ordinary content errors such as 400.",
@@ -537,8 +537,8 @@ _ORIGINAL_LESSONS = (
                 "fr": "Le modèle choisi manuellement est ajouté en dernier secours s’il n’est pas déjà dans la chaîne. OSIA avance seulement après une erreur technique avant le début de la réponse ; il ne change pas pour une erreur de contenu et ne rejoue pas un texte déjà commencé.",
             },
             {
-                "en": "When the selected model supports image input, OSIA can offer exact-target visual observation alongside structured state. Local Ollama models can avoid a remote image request when installed, but capability, speed and memory use depend on the PC and model.",
-                "fr": "Si le modèle principal ne comprend pas les images, un modèle visuel séparé peut d’abord les décrire. Les modèles Ollama locaux peuvent éviter un appel de discussion distant s’ils sont installés, mais leurs capacités, vitesse et mémoire dépendent du PC et du modèle.",
+                "en": "Select a model that supports images for visual tasks. Vision support, speed and memory use depend on the chosen model and your PC.",
+                "fr": "Sélectionnez un modèle compatible avec les images pour les tâches visuelles. Les capacités, la vitesse et la mémoire utilisée dépendent du modèle et du PC.",
             },
         ),
         example_title={"en": "Worked routing example", "fr": "Exemple de routage"},
@@ -820,8 +820,8 @@ _MASTER_NEW_SPECS: tuple[CurriculumSpec, ...] = (
         "Providers and accounts", "Fournisseurs et comptes",
         "A provider operates the AI service; an account or API key authorizes OSIA to use it.",
         "Un fournisseur exploite le service d’IA ; un compte ou une clé API autorise OSIA à l’utiliser.",
-        "ChatGPT Account uses its isolated managed sign-in. API providers exposed in Models use their own keys, quotas, availability and privacy terms; local Ollama remains a separate local option when installed. Status and errors belong to the selected route, not to OSIA as a promise of service.",
-        "Compte ChatGPT utilise une connexion gérée et isolée. Les fournisseurs API affichés dans Modèles ont leurs propres clés, quotas, disponibilités et règles de confidentialité ; Ollama reste une option locale distincte s’il est installé. L’état et les erreurs dépendent de la route choisie.",
+        "Ollama and LM Studio provide local models. A ChatGPT Account uses Codex sign-in. API providers have their own keys, limits, fees and privacy terms.",
+        "Ollama et LM Studio proposent des modèles locaux. Un compte ChatGPT utilise la connexion Codex. Les fournisseurs API appliquent leurs propres clés, limites, tarifs et règles de confidentialité.",
         "Connect one route, select one compatible model, then send a harmless test prompt before adding fallbacks.",
         "Connectez une route, choisissez un modèle compatible, puis envoyez une demande sans risque avant d’ajouter des replis.",
         "Provider availability, price and data handling can change outside OSIA.",
@@ -924,8 +924,8 @@ _MASTER_NEW_SPECS: tuple[CurriculumSpec, ...] = (
         "Visite des réglages",
         "Settings groups the controls that shape OSIA without changing conversation history.",
         "Les Réglages regroupent les contrôles qui configurent OSIA sans modifier l’historique des conversations.",
-        "General covers language, appearance, capsule, startup and this guide. Models covers accounts, API keys, models, reasoning and hierarchies. Voice and Wake word configure audio. Memory reviews durable facts. MCP / Connectors manages integrations. Connection / Mobile manages pairing and server startup. Advanced contains schedules and PC health; Updates and Legal show release and policy information.",
-        "Général couvre langue, apparence, capsule, démarrage et ce guide. Modèles couvre comptes, clés API, modèles, raisonnement et hiérarchies. Voix et Mot d’activation règlent l’audio. Mémoire examine les faits durables. MCP / Connecteurs gère les intégrations. Connexion / Mobile gère association et serveur. Avancé contient horaires et santé du PC ; Mises à jour et Légal affichent versions et règles.",
+        "General includes this guide. Models configures local and online providers. Voice and Wake word cover audio. Memory lists saved facts. MCP / Connectors manages integrations. Connection / Mobile shows authenticated device history. Advanced includes schedules. Updates and Legal show release and policy information.",
+        "Général inclut ce guide. Modèles configure les fournisseurs locaux et en ligne. Voix et Mot d’activation règlent l’audio. Mémoire affiche les souvenirs. MCP / Connecteurs gère les intégrations. Connexion / Mobile affiche l’historique des appareils authentifiés. Avancé comprend les tâches planifiées. Mises à jour et Informations légales affichent versions et règles.",
         "After changing a model or voice, run a short harmless test before starting important work.",
         "Après un changement de modèle ou de voix, lancez un essai court et sans risque.",
         "Security-related toggles change execution boundaries; read their descriptions first.",

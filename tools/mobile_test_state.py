@@ -8,6 +8,7 @@ from unittest.mock import patch
 def isolated_mobile_server_state(root: Path):
     from osia import config, conversations, durable_transport, turn_terminality, document_sources
     from osia.server import server
+    from osia.mobile_history import ConnectionHistory, FILENAME
 
     root = Path(root)
     settings = root / "config"
@@ -24,6 +25,7 @@ def isolated_mobile_server_state(root: Path):
             (turn_terminality, "CONFIG_DIR", str(settings)),
             (durable_transport, "_DEFAULT_STORE", store),
             (server, "_DURABLE_TRANSPORT", store),
+            (server, "_MOBILE_HISTORY", ConnectionHistory(settings / FILENAME, settings / "mobile_token.txt")),
             (server, "_TURN_EVENT_SEQUENCE_DIR", root / "sequences"),
             (document_sources, "_STORE", document_sources.DocumentSourceStore(root / "sources")),
         ]:

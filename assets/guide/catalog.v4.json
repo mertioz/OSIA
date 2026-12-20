@@ -1,6 +1,356 @@
 {
   "schema_version": 4,
   "content_version": 4,
+  "desktop_slides": {
+    "en": [
+      {
+        "title": "Start with local AI",
+        "caption": "With Local First, a model on your PC can answer you. If you haven’t chosen a model, OSIA prefers a suitable local one when available."
+      },
+      {
+        "title": "Prepare a local model",
+        "caption": "Install Ollama or LM Studio on your PC. Use that app to download a chat model that fits your computer. Start its local server."
+      },
+      {
+        "title": "Find your models",
+        "caption": "Click the capsule, then the sparkle at the bottom. OSIA automatically checks Ollama and LM Studio and lists the models it discovers."
+      },
+      {
+        "title": "Choose a model",
+        "caption": "Open Ollama or LM Studio. Click Use next to an available model. Active confirms your choice. The gear shows reasoning options when supported."
+      },
+      {
+        "title": "No model available?",
+        "caption": "Check that the server is running and a model is downloaded. In LM Studio, load it if needed. Click Refresh local in Models."
+      },
+      {
+        "title": "Keep your lists current",
+        "caption": "Open Models to see updated lists. OSIA refreshes each configured provider’s catalog automatically where supported. Your selection stays in place."
+      },
+      {
+        "title": "Try a first message",
+        "caption": "Ask OSIA to summarize a paragraph you paste. Type / for commands or @ to add context from a past conversation."
+      },
+      {
+        "title": "What stays on your PC?",
+        "caption": "A local model processes your prompt on your PC. It can work offline with local tools. Web searches, cloud services and online connectors can send data out."
+      },
+      {
+        "title": "Use a ChatGPT account",
+        "caption": "For a cloud model, open Settings → Models. Select ChatGPT and connect your account in your browser. OSIA uses Codex for this sign-in."
+      },
+      {
+        "title": "Add Claude or another API",
+        "caption": "In Settings → Models, choose Claude API or another provider. Save its API key, then select a model under the sparkle. Provider fees may apply."
+      },
+      {
+        "title": "Connect your tools",
+        "caption": "Open Settings → MCP / Connectors. Choose a service and follow its setup or sign-in steps. Check what data you grant access to."
+      },
+      {
+        "title": "Speak to OSIA",
+        "caption": "In Settings → Voice, choose speech recognition and a voice. Kokoro speaks locally. Allow microphone access and press Ctrl+Alt+P to try it."
+      },
+      {
+        "title": "Make OSIA yours",
+        "caption": "Click the gear, then General to change language, theme, clock or capsule visibility. Ctrl+Alt+O opens OSIA even when the capsule is hidden."
+      },
+      {
+        "title": "Pair your phone",
+        "caption": "In Settings → Connection / Mobile, show the QR code and scan it in OSIA Mobile. Keep your PC on. Check for new versions in Settings → Updates."
+      }
+    ],
+    "fr": [
+      {
+        "title": "Commence en local",
+        "caption": "Avec Local First, un modèle sur ton PC peut te répondre. Sans choix explicite, OSIA privilégie un modèle local adapté quand il est disponible."
+      },
+      {
+        "title": "Prépare un modèle local",
+        "caption": "Installe Ollama ou LM Studio sur ton PC. Dans cette application, télécharge un modèle de discussion adapté à ton PC et lance le serveur local."
+      },
+      {
+        "title": "Retrouve tes modèles",
+        "caption": "Clique sur la capsule, puis sur l’étoile en bas. OSIA détecte automatiquement Ollama et LM Studio et affiche les modèles découverts."
+      },
+      {
+        "title": "Choisis un modèle",
+        "caption": "Ouvre Ollama ou LM Studio, puis clique sur Utiliser à côté du modèle. Actif confirme ton choix. La roue dentée affiche les options de réflexion disponibles."
+      },
+      {
+        "title": "Aucun modèle disponible ?",
+        "caption": "Vérifie que le serveur tourne et qu’un modèle est téléchargé. Dans LM Studio, charge-le si besoin. Dans Modèles, clique sur Actualiser en local."
+      },
+      {
+        "title": "Des listes à jour",
+        "caption": "Ouvre Modèles pour voir les listes actualisées. OSIA met automatiquement à jour le catalogue de chaque fournisseur configuré qui le permet. Ton choix reste actif."
+      },
+      {
+        "title": "Essaie un premier message",
+        "caption": "Colle un paragraphe et demande à OSIA de le résumer. Tape / pour les commandes ou @ pour ajouter le contexte d’une ancienne discussion."
+      },
+      {
+        "title": "Que garde ton PC ?",
+        "caption": "Un modèle local traite ta demande sur ton PC. Il peut fonctionner hors ligne avec des outils locaux. Le Web, le cloud et les connecteurs en ligne peuvent transmettre des données."
+      },
+      {
+        "title": "Utilise ton compte ChatGPT",
+        "caption": "Pour un modèle en ligne, ouvre Paramètres → Modèles. Sélectionne ChatGPT et connecte-toi dans ton navigateur. OSIA utilise Codex pour cette connexion."
+      },
+      {
+        "title": "Ajoute Claude ou une API",
+        "caption": "Dans Paramètres → Modèles, choisis Claude API ou un autre fournisseur. Enregistre sa clé API, puis choisis un modèle via l’étoile. Des frais peuvent s’appliquer."
+      },
+      {
+        "title": "Relie tes outils",
+        "caption": "Dans Paramètres → MCP / Connecteurs, choisis un service et suis les étapes de configuration ou de connexion. Vérifie les accès que tu accordes."
+      },
+      {
+        "title": "Parle à OSIA",
+        "caption": "Dans Paramètres → Voix, choisis la reconnaissance vocale et une voix. Kokoro lit les réponses en local. Autorise le micro et essaie Ctrl+Alt+P."
+      },
+      {
+        "title": "Personnalise OSIA",
+        "caption": "Clique sur la roue dentée, puis sur Général pour régler langue, thème, heure et capsule. Ctrl+Alt+O ouvre OSIA même si la capsule est masquée."
+      },
+      {
+        "title": "Associe ton téléphone",
+        "caption": "Dans Paramètres → Connexion / Mobile, affiche le QR code et scanne-le avec OSIA Mobile. Garde le PC allumé. Vérifie les mises à jour dans Paramètres → Mises à jour."
+      }
+    ],
+    "de": [
+      {
+        "title": "Mit lokaler KI beginnen",
+        "caption": "Bei Local First antwortet ein Modell auf Ihrem PC. Wenn Sie noch kein Modell ausgewählt haben, bevorzugt OSIA ein geeignetes verfügbares lokales Modell."
+      },
+      {
+        "title": "Lokales Modell einrichten",
+        "caption": "Installieren Sie Ollama oder LM Studio. Laden Sie dort ein für Ihren PC geeignetes Chatmodell herunter und starten Sie den lokalen Server."
+      },
+      {
+        "title": "Modelle finden",
+        "caption": "Klicken Sie auf die Kapsel und unten auf den Stern. OSIA erkennt Ollama und LM Studio automatisch und zeigt die gefundenen Modelle an."
+      },
+      {
+        "title": "Modell auswählen",
+        "caption": "Öffnen Sie Ollama oder LM Studio in der Liste. Klicken Sie neben dem Modell auf Verwenden. Aktiv bestätigt die Wahl. Das Zahnrad zeigt verfügbare Denkoptionen."
+      },
+      {
+        "title": "Kein Modell verfügbar?",
+        "caption": "Prüfen Sie, ob der Server läuft und ein Modell heruntergeladen ist. Laden Sie es bei Bedarf in LM Studio. Klicken Sie unter Modelle auf Lokal aktualisieren."
+      },
+      {
+        "title": "Aktuelle Modelllisten",
+        "caption": "Öffnen Sie Modelle. OSIA aktualisiert die Kataloge eingerichteter Anbieter automatisch, wenn diese es unterstützen. Ihre Auswahl bleibt erhalten."
+      },
+      {
+        "title": "Erste Anfrage",
+        "caption": "Fügen Sie einen Absatz ein und bitten Sie OSIA um eine Zusammenfassung. Mit / öffnen Sie Befehle und mit @ fügen Sie Kontext aus einem früheren Chat hinzu."
+      },
+      {
+        "title": "Was bleibt auf dem PC?",
+        "caption": "Ein lokales Modell verarbeitet Ihre Eingabe auf dem PC. Lokale Aufgaben können offline funktionieren. Websuche, Cloud und Online-Dienste können Daten übertragen."
+      },
+      {
+        "title": "ChatGPT-Konto verbinden",
+        "caption": "Öffnen Sie Einstellungen → Modelle und wählen Sie Ihr ChatGPT-Konto. Melden Sie sich im Browser an. OSIA nutzt dafür Codex."
+      },
+      {
+        "title": "Claude und weitere APIs",
+        "caption": "Wählen Sie unter Einstellungen → Modelle die Claude API oder einen anderen Anbieter. Speichern Sie den API-Schlüssel und wählen Sie über den Stern ein Modell. Gebühren sind möglich."
+      },
+      {
+        "title": "Dienste verbinden",
+        "caption": "Wählen Sie unter Einstellungen → MCP / Konnektoren einen Dienst. Folgen Sie den Schritten zur Einrichtung oder Anmeldung und prüfen Sie die Zugriffsrechte."
+      },
+      {
+        "title": "Mit OSIA sprechen",
+        "caption": "Wählen Sie unter Einstellungen → Stimme die Spracherkennung und eine Stimme. Kokoro liest lokal vor. Erlauben Sie den Mikrofonzugriff und testen Sie Ctrl+Alt+P."
+      },
+      {
+        "title": "OSIA anpassen",
+        "caption": "Unter Zahnrad → Allgemein ändern Sie Sprache, Design, Uhr und Kapsel. Ctrl+Alt+O öffnet OSIA auch bei ausgeblendeter Kapsel."
+      },
+      {
+        "title": "Telefon koppeln",
+        "caption": "Öffnen Sie Einstellungen → Verbindung / Mobil und scannen Sie den QR-Code mit OSIA Mobile. Lassen Sie den PC an. Updates finden Sie in den Einstellungen."
+      }
+    ],
+    "es": [
+      {
+        "title": "Empieza con IA local",
+        "caption": "Con Local First, un modelo de tu PC puede responderte. Si aún no has elegido uno, OSIA da prioridad a un modelo local adecuado cuando está disponible."
+      },
+      {
+        "title": "Prepara un modelo local",
+        "caption": "Instala Ollama o LM Studio en tu PC. Desde esa aplicación, descarga un modelo de chat adecuado para tu equipo e inicia el servidor local."
+      },
+      {
+        "title": "Encuentra tus modelos",
+        "caption": "Haz clic en la cápsula y luego en la estrella de abajo. OSIA detecta automáticamente Ollama y LM Studio y muestra los modelos que encuentra."
+      },
+      {
+        "title": "Elige un modelo",
+        "caption": "Abre Ollama o LM Studio en la lista. Pulsa Usar junto a un modelo disponible. Activo confirma tu elección. El engranaje muestra las opciones de razonamiento compatibles."
+      },
+      {
+        "title": "¿No hay modelos disponibles?",
+        "caption": "Comprueba que el servidor esté activo y que hayas descargado un modelo. En LM Studio, cárgalo si hace falta. En Modelos, pulsa Actualizar locales."
+      },
+      {
+        "title": "Listas al día",
+        "caption": "Abre Modelos. OSIA actualiza automáticamente el catálogo de cada proveedor configurado que lo permita. Tu elección se conserva."
+      },
+      {
+        "title": "Prueba un mensaje",
+        "caption": "Pega un párrafo y pide un resumen. Escribe / para ver los comandos o @ para añadir contexto de una conversación anterior."
+      },
+      {
+        "title": "¿Qué se queda en tu PC?",
+        "caption": "Un modelo local procesa tu petición en tu PC y puede trabajar sin conexión con herramientas locales. Las búsquedas web, la nube y los conectores en línea pueden enviar datos."
+      },
+      {
+        "title": "Conecta tu cuenta de ChatGPT",
+        "caption": "Para usar la nube, abre Ajustes → Modelos. Elige la cuenta de ChatGPT e inicia sesión en el navegador. OSIA usa Codex para conectarte."
+      },
+      {
+        "title": "Añade Claude u otra API",
+        "caption": "En Ajustes → Modelos, elige Claude API u otro proveedor. Guarda su clave API y elige un modelo con la estrella. El proveedor puede cobrar por el uso."
+      },
+      {
+        "title": "Conecta tus herramientas",
+        "caption": "En Ajustes → MCP / Conectores, elige un servicio y sigue los pasos de configuración o inicio de sesión. Revisa los permisos que concedes."
+      },
+      {
+        "title": "Habla con OSIA",
+        "caption": "En Ajustes → Voz, elige el reconocimiento de voz y una voz. Kokoro lee en local. Permite el acceso al micrófono y prueba Ctrl+Alt+P."
+      },
+      {
+        "title": "Personaliza OSIA",
+        "caption": "Pulsa el engranaje y abre General para ajustar el idioma, tema, reloj y cápsula. Ctrl+Alt+O abre OSIA incluso con la cápsula oculta."
+      },
+      {
+        "title": "Vincula tu teléfono",
+        "caption": "En Ajustes → Conexión / Móvil, muestra el código QR y escanéalo con OSIA Mobile. Deja el PC encendido. Busca actualizaciones en Ajustes."
+      }
+    ],
+    "ja": [
+      {
+        "title": "ローカルAIから始める",
+        "caption": "Local First では、PC上のモデルが質問に答えます。自分でモデルを選んでいない場合、OSIA は利用可能な適切なローカルモデルを優先します。"
+      },
+      {
+        "title": "モデルを準備する",
+        "caption": "PCに Ollama または LM Studio をインストールします。そのアプリでPCに合うチャットモデルをダウンロードし、ローカルサーバーを起動します。"
+      },
+      {
+        "title": "モデルを見つける",
+        "caption": "カプセルをクリックし、下の星を開きます。OSIA が Ollama と LM Studio を自動で検出し、見つかったモデルを一覧に表示します。"
+      },
+      {
+        "title": "モデルを選ぶ",
+        "caption": "一覧から Ollama または LM Studio を開き、使えるモデルの横の「使用」を押します。使用中の表示を確認します。対応モデルでは歯車から推論を設定できます。"
+      },
+      {
+        "title": "モデルが使えない場合",
+        "caption": "サーバーが起動し、モデルをダウンロード済みか確認します。必要なら LM Studio で読み込み、「モデル」で「ローカルを更新」を押します。"
+      },
+      {
+        "title": "一覧の自動更新",
+        "caption": "「モデル」を開くと、設定済みの各プロバイダーが対応している場合、OSIA がモデル一覧を自動更新します。選択は維持されます。"
+      },
+      {
+        "title": "最初のメッセージ",
+        "caption": "文章を貼り付けて要約を頼んでみましょう。/ でコマンドを表示し、@ で過去の会話の内容を追加できます。"
+      },
+      {
+        "title": "PC内に残るデータ",
+        "caption": "ローカルモデルはPC上で入力を処理します。ローカルの機能だけならオフラインでも使えます。ウェブ検索、クラウド、外部連携ではデータが送信される場合があります。"
+      },
+      {
+        "title": "ChatGPT に接続する",
+        "caption": "クラウドも使う場合は「設定」→「モデル」で ChatGPT アカウントを選び、ブラウザーでログインします。OSIA はこの接続に Codex を使います。"
+      },
+      {
+        "title": "Claude などのAPIを追加",
+        "caption": "「設定」→「モデル」で Claude API などを選び、APIキーを保存します。星からモデルを選びます。利用料がかかる場合があります。"
+      },
+      {
+        "title": "ツールと連携する",
+        "caption": "「設定」→「MCP / コネクタ」でサービスを選び、設定やログインの手順に従います。許可する範囲を確認してください。"
+      },
+      {
+        "title": "OSIA に話しかける",
+        "caption": "「設定」→「音声」で音声認識と声を選択します。Kokoro はPC上で読み上げます。マイクを許可し、Ctrl+Alt+P を試してください。"
+      },
+      {
+        "title": "使いやすく調整する",
+        "caption": "歯車から「一般」を開き、言語、テーマ、時刻表示、カプセルを設定します。非表示でも Ctrl+Alt+O で OSIA を開けます。"
+      },
+      {
+        "title": "スマートフォンと接続",
+        "caption": "「設定」→「接続 / モバイル」でQRコードを表示し、OSIA Mobile で読み取ります。PCは起動したままにします。更新は設定から確認できます。"
+      }
+    ],
+    "zh": [
+      {
+        "title": "优先使用本地 AI",
+        "caption": "Local First 让电脑上的模型回答问题。如果你还没有选择模型，OSIA 会优先使用合适且可用的本地模型。"
+      },
+      {
+        "title": "准备本地模型",
+        "caption": "在电脑上安装 Ollama 或 LM Studio。用该应用下载适合电脑性能的聊天模型，然后启动本地服务器。"
+      },
+      {
+        "title": "查找模型",
+        "caption": "点击胶囊，再点击下方的星形图标。OSIA 会自动检测 Ollama 和 LM Studio，并列出发现的模型。"
+      },
+      {
+        "title": "选择模型",
+        "caption": "在列表中打开 Ollama 或 LM Studio，点击可用模型旁的“使用”。确认已显示“使用中”。若模型支持推理，可点击齿轮调整。"
+      },
+      {
+        "title": "模型不可用？",
+        "caption": "检查服务器是否运行，模型是否已下载。必要时在 LM Studio 中加载模型，然后在“模型”中点击“刷新本地模型”。"
+      },
+      {
+        "title": "自动更新列表",
+        "caption": "打开“模型”时，OSIA 会自动更新已配置且支持此功能的各服务商的模型列表。你选择的模型会保留。"
+      },
+      {
+        "title": "发送第一条消息",
+        "caption": "粘贴一段文字，请 OSIA 帮你总结。输入 / 查看命令，输入 @ 添加以前的对话作为上下文。"
+      },
+      {
+        "title": "哪些数据留在电脑上？",
+        "caption": "本地模型在电脑上处理输入。仅使用本地工具时可以离线工作。网页搜索、云服务和在线连接器可能会将数据发送到外部。"
+      },
+      {
+        "title": "连接 ChatGPT 账号",
+        "caption": "需要云端模型时，打开“设置”→“模型”，选择 ChatGPT 账号并在浏览器中登录。OSIA 通过 Codex 连接账号。"
+      },
+      {
+        "title": "添加 Claude 或其他 API",
+        "caption": "在“设置”→“模型”中选择 Claude API 或其他服务商。保存 API 密钥，再通过星形图标选择模型。服务商可能会收费。"
+      },
+      {
+        "title": "连接工具",
+        "caption": "在“设置”→“MCP / 连接器”中选择服务，按提示配置或登录。请确认允许访问哪些数据。"
+      },
+      {
+        "title": "与 OSIA 对话",
+        "caption": "在“设置”→“语音”中选择语音识别服务和声音。Kokoro 可在本地朗读。允许使用麦克风后，按 Ctrl+Alt+P 试试。"
+      },
+      {
+        "title": "个性化设置",
+        "caption": "点击齿轮，进入“常规”，设置语言、主题、时间格式和胶囊显示。即使隐藏胶囊，也能按 Ctrl+Alt+O 打开 OSIA。"
+      },
+      {
+        "title": "连接手机",
+        "caption": "在“设置”→“连接 / 移动”中显示二维码，用 OSIA Mobile 扫描。请保持电脑开机。你可以在设置中检查更新。"
+      }
+    ]
+  },
   "tracks": [
     {
       "track_id": "getting-started",
@@ -24,8 +374,8 @@
             "fr": "OSIA fonctionne depuis votre PC"
           },
           "subtitle": {
-            "en": "OSIA is an assistant that runs primarily on your computer. You can talk to it from the PC interface or from OSIA Mobile. It can answer questions, explain information and use the tools that are available on your computer.",
-            "fr": "OSIA est un assistant qui fonctionne principalement sur votre ordinateur. Vous pouvez lui parler depuis l’interface PC ou OSIA Mobile. Il peut répondre à des questions, expliquer des informations et utiliser les outils disponibles sur votre ordinateur."
+            "en": "OSIA works from your PC, including when you use OSIA Mobile. With Local First, a suitable model on the PC can answer without sending prompts to a cloud model. It can answer questions, explain information and use the tools that are available on your computer.",
+            "fr": "OSIA fonctionne sur votre PC, même depuis OSIA Mobile. Avec Local First, un modèle adapté sur le PC peut répondre sans transmettre vos demandes à un modèle en ligne. Il peut répondre à des questions, expliquer des informations et utiliser les outils disponibles sur votre ordinateur."
           },
           "body_blocks": [],
           "callouts": [
@@ -55,45 +405,7 @@
           },
           "legacy_ids": [
             "essential.what-is-osia"
-          ],
-          "platform_variants": {
-            "mobile": {
-              "subtitle": {
-                "en": "OSIA Mobile is the phone interface for OSIA running on your computer.",
-                "fr": "OSIA Mobile est l’interface téléphonique d’OSIA exécuté sur votre ordinateur."
-              },
-              "body_blocks": [
-                {
-                  "en": "The PC provides the intelligence and services. The phone continues conversations, sends remote requests and uses voice while that PC is running and connected.",
-                  "fr": "Le PC fournit l’intelligence et les services. Le téléphone poursuit les conversations, envoie des demandes à distance et utilise la voix tant que ce PC fonctionne et reste connecté."
-                }
-              ],
-              "callouts": [
-                {
-                  "kind": "example",
-                  "title": {
-                    "en": "Try this",
-                    "fr": "Essayez ceci"
-                  },
-                  "body": {
-                    "en": "Continue on the phone the planning task you started on the PC.",
-                    "fr": "Poursuivez sur le téléphone la planification commencée sur le PC."
-                  }
-                },
-                {
-                  "kind": "remember",
-                  "title": {
-                    "en": "Remember",
-                    "fr": "À retenir"
-                  },
-                  "body": {
-                    "en": "The phone is a secure interface to your OSIA PC, not a separate AI system.",
-                    "fr": "Le téléphone est une interface sécurisée vers votre PC OSIA, pas un système IA distinct."
-                  }
-                }
-              ]
-            }
-          }
+          ]
         },
         {
           "slide_id": "essential.requirements",
@@ -135,59 +447,32 @@
           },
           "legacy_ids": [
             "essential.what-is-osia"
-          ],
-          "platform_variants": {
-            "mobile": {
-              "subtitle": {
-                "en": "Have OSIA running on the PC and OSIA Mobile installed on the phone.",
-                "fr": "OSIA doit fonctionner sur le PC et OSIA Mobile doit être installé sur le téléphone."
-              },
-              "body_blocks": [
-                {
-                  "en": "Keep the PC awake and give the phone working network access. You do not need to understand ports, certificates, WebSockets, STUN, ICE or TURN.",
-                  "fr": "Laissez le PC actif et donnez au téléphone un accès réseau fonctionnel. Vous n’avez pas besoin de comprendre ports, certificats, WebSockets, STUN, ICE ou TURN."
-                }
-              ],
-              "callouts": [
-                {
-                  "kind": "remember",
-                  "title": {
-                    "en": "Remember",
-                    "fr": "À retenir"
-                  },
-                  "body": {
-                    "en": "Treat the temporary pairing token like a password.",
-                    "fr": "Traitez le jeton d’association temporaire comme un mot de passe."
-                  }
-                }
-              ]
-            }
-          }
+          ]
         },
         {
           "slide_id": "essential.ai-route",
           "track_id": "getting-started",
           "order": 3,
           "title": {
-            "en": "Choose one AI route",
-            "fr": "Choisir une méthode IA"
+            "en": "Start with a local model",
+            "fr": "Commencer avec un modèle local"
           },
           "subtitle": {
-            "en": "OSIA needs one AI connection method before it can prepare useful answers.",
-            "fr": "OSIA a besoin d’une méthode de connexion à une IA pour préparer des réponses utiles."
+            "en": "Start with a local chat model if your computer can run one. An explicit choice takes priority over automatic local selection.",
+            "fr": "Commencez par un modèle de discussion local si votre ordinateur le permet. Votre choix explicite prime sur la sélection locale automatique."
           },
           "body_blocks": [
             {
-              "en": "The first path is a ChatGPT Account connection. OSIA uses its managed account integration and keeps that selection separate from API providers.",
-              "fr": "La première possibilité est de connecter un compte ChatGPT. OSIA utilise son intégration de compte gérée et conserve ce choix séparé des fournisseurs API."
+              "en": "Install Ollama or LM Studio, download a chat model there and start the local server. OSIA detects supported local environments and discovers their models automatically. In Models, open the provider and click Use on an available model.",
+              "fr": "Installez Ollama ou LM Studio, téléchargez un modèle de discussion et lancez le serveur local. OSIA détecte automatiquement les environnements compatibles et leurs modèles. Dans Modèles, ouvrez le fournisseur et cliquez sur Utiliser pour un modèle disponible."
             },
             {
-              "en": "The second path is an API key from a provider such as Anthropic, OpenAI, Google, DeepSeek, xAI, Groq or Mistral. A local Ollama model can also be selected when it is installed.",
-              "fr": "La seconde possibilité est une clé API d’un fournisseur comme Anthropic, OpenAI, Google, DeepSeek, xAI, Groq ou Mistral. Un modèle Ollama local peut aussi être sélectionné s’il est installé."
+              "en": "A model found on disk may still need its server or a load step. Start the server, load the model if needed and click Refresh local. Local inference can work offline when the tools and data you need are also local.",
+              "fr": "Un modèle trouvé sur le disque peut nécessiter un serveur actif ou un chargement. Lancez le serveur, chargez le modèle si nécessaire et cliquez sur Actualiser en local. Le fonctionnement hors ligne dépend aussi des outils et des données utilisés."
             },
             {
-              "en": "You do not normally need both paths. Availability, price, limits and data handling depend on the account, provider and model you choose; OSIA does not make them free or unlimited.",
-              "fr": "Vous n’avez généralement pas besoin des deux. La disponibilité, le prix, les limites et le traitement des données dépendent du compte, du fournisseur et du modèle choisis ; OSIA ne les rend ni gratuits ni illimités."
+              "en": "For additional models, connect a ChatGPT Account through Codex or save an API key in Settings → Models. Catalogs refresh automatically where the configured provider supports discovery. Online requests may share data with that service and incur fees.",
+              "fr": "Pour compléter ce choix, connectez un compte ChatGPT via Codex ou enregistrez une clé API dans Paramètres → Modèles. Les catalogues se mettent à jour automatiquement si le fournisseur configuré le permet. Les services en ligne peuvent recevoir des données et facturer leur utilisation."
             }
           ],
           "callouts": [
@@ -198,8 +483,8 @@
                 "fr": "Choix simple"
               },
               "body": {
-                "en": "If you want to use your connected ChatGPT account, choose that route. If you received a provider API key, save it and select one of that provider’s models.",
-                "fr": "Pour utiliser votre compte ChatGPT connecté, choisissez cette méthode. Si vous avez reçu une clé API, enregistrez-la puis sélectionnez un modèle de ce fournisseur."
+                "en": "Try asking your local model to summarize a short paragraph. If your PC lacks memory, choose a smaller model or connect an online provider.",
+                "fr": "Demandez à votre modèle local de résumer un court paragraphe. Si la mémoire du PC manque, choisissez un modèle plus petit ou un fournisseur en ligne."
               }
             },
             {
@@ -209,8 +494,8 @@
                 "fr": "À retenir"
               },
               "body": {
-                "en": "Configure one working AI method first. You can add or change methods later in Settings → Models.",
-                "fr": "Configurez d’abord une méthode IA fonctionnelle. Vous pourrez la modifier plus tard dans Réglages → Modèles."
+                "en": "The sparkle opens model selection. The gear opens Settings for configuring services.",
+                "fr": "L’étoile ouvre le choix du modèle. La roue dentée ouvre les paramètres des services."
               }
             }
           ],
@@ -218,8 +503,8 @@
             "kind": "native",
             "key": "essential.ai-route",
             "alt": {
-              "en": "OSIA visual explaining choose one ai route.",
-              "fr": "Visuel OSIA expliquant choisir une méthode ia."
+              "en": "OSIA visual explaining start with a local model.",
+              "fr": "Visuel OSIA expliquant commencer avec un modèle local."
             }
           },
           "action": {
@@ -239,13 +524,13 @@
             "fr": "Connecter un compte ChatGPT"
           },
           "subtitle": {
-            "en": "Open Settings → Models, then choose ChatGPT Account in the provider selector.",
-            "fr": "Ouvrez Réglages → Modèles, puis choisissez Compte ChatGPT dans la liste des fournisseurs."
+            "en": "To add a cloud option, open Settings → Models and select ChatGPT.",
+            "fr": "Pour ajouter un service en ligne, ouvrez Paramètres → Modèles et sélectionnez ChatGPT."
           },
           "body_blocks": [
             {
-              "en": "Select Connect and follow the displayed sign-in instructions. Authentication happens through OSIA’s isolated managed account flow; the guide never opens it for you.",
-              "fr": "Sélectionnez Connecter et suivez les instructions affichées. L’authentification utilise le flux de compte géré et isolé d’OSIA ; le guide ne l’ouvre jamais à votre place."
+              "en": "Click Connect with ChatGPT and complete the Codex sign-in in your browser.",
+              "fr": "Cliquez sur Se connecter avec ChatGPT et terminez la connexion Codex dans le navigateur."
             },
             {
               "en": "A check mark and Connected status confirm that the account is ready. The page may also show the selected account model and sanitized usage information.",
@@ -386,22 +671,7 @@
           },
           "legacy_ids": [
             "essential.mobile-pairing"
-          ],
-          "platform_variants": {
-            "mobile": {
-              "subtitle": {
-                "en": "The PC must be awake and reachable before pairing starts.",
-                "fr": "Le PC doit être actif et joignable avant l’association."
-              },
-              "body_blocks": [
-                {
-                  "en": "Open OSIA on both devices and confirm that the phone has network access.",
-                  "fr": "Ouvrez OSIA sur les deux appareils et vérifiez l’accès réseau du téléphone."
-                }
-              ],
-              "callouts": []
-            }
-          }
+          ]
         },
         {
           "slide_id": "essential.pairing-token",
@@ -412,8 +682,8 @@
             "fr": "Trouver le jeton d’association"
           },
           "subtitle": {
-            "en": "Install or open OSIA Mobile. On the PC, open Settings → Connection / Mobile and reveal the pairing token only when you are ready to enter it on your phone.",
-            "fr": "Installez ou ouvrez OSIA Mobile. Sur le PC, ouvrez Réglages → Connexion / Mobile et n’affichez le jeton que lorsque vous êtes prêt à le saisir sur le téléphone."
+            "en": "On the PC, open Settings → Connection / Mobile. Show the QR code only when ready to scan it in OSIA Mobile.",
+            "fr": "Sur le PC, ouvrez Paramètres → Connexion / Mobile. Affichez le QR code au moment de le scanner dans OSIA Mobile."
           },
           "body_blocks": [],
           "callouts": [],
@@ -432,43 +702,7 @@
           },
           "legacy_ids": [
             "essential.mobile-pairing"
-          ],
-          "platform_variants": {
-            "mobile": {
-              "subtitle": {
-                "en": "On the PC, open Settings → Connection / Mobile and reveal the private temporary token.",
-                "fr": "Sur le PC, ouvrez Réglages → Connexion / Mobile et affichez le jeton temporaire privé."
-              },
-              "body_blocks": [
-                {
-                  "en": "Enter or copy it only into OSIA Mobile. Tutorials and support images must use DEMO-CODE or a fully masked value.",
-                  "fr": "Saisissez-le ou copiez-le uniquement dans OSIA Mobile. Les guides et captures d’assistance doivent utiliser DEMO-CODE ou une valeur entièrement masquée."
-                }
-              ],
-              "callouts": [
-                {
-                  "kind": "remember",
-                  "title": {
-                    "en": "Remember",
-                    "fr": "À retenir"
-                  },
-                  "body": {
-                    "en": "Never share the token or a screenshot that reveals it.",
-                    "fr": "Ne partagez jamais le jeton ni une capture qui le révèle."
-                  }
-                }
-              ],
-              "visual": {
-                "kind": "screenshot",
-                "key": "pairing-token-locator",
-                "asset": "assets/guide/pc-pairing.png",
-                "alt": {
-                  "en": "OSIA PC mobile-pairing settings with a completely masked token.",
-                  "fr": "Réglages d’association mobile OSIA PC avec un jeton entièrement masqué."
-                }
-              }
-            }
-          }
+          ]
         },
         {
           "slide_id": "essential.pairing-connect",
@@ -479,8 +713,8 @@
             "fr": "Connecter le téléphone"
           },
           "subtitle": {
-            "en": "Enter the token exactly, then complete the pairing screen. The phone uses token-derived proofs and encrypted handshakes to find and authenticate the PC; the raw token is not published to the public relay.",
-            "fr": "Saisissez exactement le jeton, puis terminez l’association. Le téléphone utilise des preuves dérivées du jeton et des échanges chiffrés pour trouver et authentifier le PC ; le jeton brut n’est pas publié au relais public."
+            "en": "You can also enter the pairing token by hand. Keep the token and QR code private.",
+            "fr": "Vous pouvez aussi saisir le jeton d’association à la main. Gardez le jeton et le QR code confidentiels."
           },
           "body_blocks": [],
           "callouts": [
@@ -510,22 +744,7 @@
           },
           "legacy_ids": [
             "essential.mobile-pairing"
-          ],
-          "platform_variants": {
-            "mobile": {
-              "subtitle": {
-                "en": "Enter or paste the PC token on the Mobile Connection page, then validate it.",
-                "fr": "Saisissez ou collez le jeton PC sur la page Connexion Mobile, puis validez-le."
-              },
-              "body_blocks": [
-                {
-                  "en": "Wait while the phone establishes trust. If it fails, check for an expired or mistyped token, an offline PC or missing phone network access.",
-                  "fr": "Attendez que le téléphone établisse la confiance. En cas d’échec, vérifiez le jeton expiré ou mal saisi, le PC hors ligne ou l’accès réseau du téléphone."
-                }
-              ],
-              "callouts": []
-            }
-          }
+          ]
         },
         {
           "slide_id": "essential.pairing-trust",
@@ -536,8 +755,8 @@
             "fr": "Comprendre l’état Connecté"
           },
           "subtitle": {
-            "en": "A connected badge in the mobile app confirms success. Regenerating the PC token invalidates the old one, so every phone must pair again.",
-            "fr": "Un badge Connecté dans l’application mobile confirme la réussite. Régénérer le jeton PC invalide l’ancien ; chaque téléphone doit alors être associé de nouveau."
+            "en": "History shows live and previous authenticated connections. Regenerating the token requires pairing again.",
+            "fr": "L’historique présente les connexions authentifiées actives et passées. Après régénération du jeton, il faut refaire l’association."
           },
           "body_blocks": [],
           "callouts": [
@@ -567,34 +786,19 @@
           },
           "legacy_ids": [
             "essential.mobile-pairing"
-          ],
-          "platform_variants": {
-            "mobile": {
-              "subtitle": {
-                "en": "Connected means the phone is paired and ready to exchange messages with the PC.",
-                "fr": "Connecté signifie que le téléphone est associé et prêt à échanger avec le PC."
-              },
-              "body_blocks": [
-                {
-                  "en": "Stored trust enables later reconnects. Reinstalling the app, clearing storage or resetting PC trust can require a new token.",
-                  "fr": "La confiance enregistrée permet les reconnexions. Réinstaller l’app, effacer son stockage ou réinitialiser la confiance PC peut exiger un nouveau jeton."
-                }
-              ],
-              "callouts": []
-            }
-          }
+          ]
         },
         {
           "slide_id": "essential.pc-settings-map",
           "track_id": "getting-started",
           "order": 10,
           "title": {
-            "en": "The 11 Settings categories",
-            "fr": "Les 11 catégories des Réglages"
+            "en": "Find your settings",
+            "fr": "Retrouver ses paramètres"
           },
           "subtitle": {
-            "en": "Settings is organized into eleven real categories. Each one has a specific purpose. General — language, appearance, capsule, startup, Restart/Close OSIA and this guide. Models — ChatGPT Account, providers, API keys, models and fallback hierarchy. Voice — spoken output (TTS) and microphone transcription (STT). Wake word — listening for “OSIA” and its optional greeting.",
-            "fr": "Les réglages sont organisés en onze catégories réelles. Chacune a un rôle précis. Général — langue, apparence, capsule, démarrage, Redémarrer/Fermer OSIA et ce guide. Modèles — Compte ChatGPT, fournisseurs, clés API, modèles et hiérarchie de secours. Voix — sortie parlée (TTS) et transcription du micro (STT). Mot d’activation — écoute de « OSIA » et message d’accueil facultatif."
+            "en": "Use Settings to configure OSIA. Open Models from the bottom bar to choose the model that will answer. General — language, theme, capsule and guide. Models — local services, ChatGPT Account, Claude API and other providers. Voice — speech output and transcription. Wake word — voice activation settings.",
+            "fr": "Utilisez les paramètres pour configurer OSIA. Ouvrez Modèles dans la barre du bas pour choisir le modèle qui répondra. Général — langue, thème, capsule et guide. Modèles — services locaux, compte ChatGPT, Claude API et autres fournisseurs. Voix — lecture et transcription. Mot d’activation — réglages vocaux."
           },
           "body_blocks": [],
           "callouts": [],
@@ -602,8 +806,8 @@
             "kind": "native",
             "key": "essential.pc-settings-map",
             "alt": {
-              "en": "OSIA visual explaining the 11 settings categories.",
-              "fr": "Visuel OSIA expliquant les 11 catégories des réglages."
+              "en": "OSIA visual explaining find your settings.",
+              "fr": "Visuel OSIA expliquant retrouver ses paramètres."
             }
           },
           "action": {
@@ -623,8 +827,8 @@
             "fr": "Naviguer dans OSIA PC"
           },
           "subtitle": {
-            "en": "Memory — review and control long-term local memory. Execution — OSIA is always full-access; only system-critical destruction is blocked. Execution — OSIA is always full-access; only system-critical destruction is blocked. MCP / Connectors — optional external tool connections and write-safety choices. Connection / Mobile — phone pairing and owned server startup. Advanced — scheduled tasks and PC health monitoring.",
-            "fr": "Mémoire — consultation et contrôle de la mémoire locale durable. Exécution — OSIA est toujours en accès complet ; seule la destruction système critique est bloquée. Exécution — OSIA est toujours en accès complet ; seule la destruction système critique est bloquée. MCP / Connecteurs — connexions facultatives à des outils externes et sécurité des écritures. Connexion / Mobile — association du téléphone et démarrage du serveur. Avancé — tâches planifiées et surveillance du PC."
+            "en": "Memory — saved facts. MCP / Connectors — optional services. Connection / Mobile — pairing, server startup and history. Network permissions — operating system settings. Advanced — scheduled tasks and monitoring.",
+            "fr": "Mémoire — souvenirs enregistrés. MCP / Connecteurs — services facultatifs. Connexion / Mobile — association, démarrage du serveur et historique. Autorisations réseau — réglages système. Avancé — tâches planifiées et suivi."
           },
           "body_blocks": [],
           "callouts": [
@@ -665,8 +869,8 @@
             "fr": "Naviguer dans OSIA Mobile"
           },
           "subtitle": {
-            "en": "Updates — versions, changes and update status. Legal — versions, privacy and legal information. The bottom navigation also opens Conversations, Models, Settings, and OSIA personality/skills. Every request starts and finishes in Chat; durable actions do not open a second mode. Features that are disabled or unavailable remain visibly unavailable; the guide does not activate them.",
-            "fr": "Mises à jour — versions, changements et état des mises à jour. Légal — versions, confidentialité et informations légales. La navigation inférieure ouvre aussi Conversations, Modèles, Réglages et la personnalité/les compétences OSIA. Chaque demande commence et se termine dans Chat ; les actions durables n’ouvrent pas un second mode. Les fonctions désactivées ou indisponibles le restent ; le guide ne les active pas."
+            "en": "Updates — version and availability where supported. Legal and donations — policies and support. The bottom navigation also opens Conversations, Models, Settings, and OSIA personality/skills. Every request starts and finishes in Chat; durable actions do not open a second mode. Features that are disabled or unavailable remain visibly unavailable; the guide does not activate them.",
+            "fr": "Mises à jour — version et disponibilité selon la plateforme. Informations légales et dons — règles et soutien. La navigation inférieure ouvre aussi Conversations, Modèles, Réglages et la personnalité/les compétences OSIA. Chaque demande commence et se termine dans Chat ; les actions durables n’ouvrent pas un second mode. Les fonctions désactivées ou indisponibles le restent ; le guide ne les active pas."
           },
           "body_blocks": [],
           "callouts": [
@@ -696,34 +900,7 @@
           },
           "legacy_ids": [
             "essential.menu-tour"
-          ],
-          "platform_variants": {
-            "mobile": {
-              "subtitle": {
-                "en": "Chat is the main place for active conversations and messages.",
-                "fr": "Discussion est le lieu principal des conversations et messages actifs."
-              },
-              "body_blocks": [
-                {
-                  "en": "Chat continues the same conversation across PC and phone; Conversations manages chats; Settings holds notifications and preferences; Memory shows saved memories; Models and OSIA configure providers, skills and personality; Connection handles pairing and recovery.",
-                  "fr": "Chat poursuit la même conversation sur PC et téléphone ; Conversations gère les discussions ; Réglages contient les notifications et préférences ; Mémoire affiche les souvenirs enregistrés ; Modèles et OSIA configurent les fournisseurs, compétences et la personnalité ; Connexion gère l’association et la récupération."
-                }
-              ],
-              "callouts": [
-                {
-                  "kind": "remember",
-                  "title": {
-                    "en": "Remember",
-                    "fr": "À retenir"
-                  },
-                  "body": {
-                    "en": "Conversations remain PC-authoritative when viewed from the phone.",
-                    "fr": "Les conversations restent gérées par le PC lorsqu’elles sont consultées sur le téléphone."
-                  }
-                }
-              ]
-            }
-          }
+          ]
         },
         {
           "slide_id": "essential.first-request",
@@ -753,34 +930,7 @@
           },
           "legacy_ids": [
             "essential.first-requests"
-          ],
-          "platform_variants": {
-            "mobile": {
-              "subtitle": {
-                "en": "Open or create a conversation, state a clear goal, add useful context and describe the result you want.",
-                "fr": "Ouvrez ou créez une conversation, indiquez un objectif clair, ajoutez le contexte utile et décrivez le résultat souhaité."
-              },
-              "body_blocks": [
-                {
-                  "en": "Send it, wait for OSIA’s answer, then continue in the same conversation.",
-                  "fr": "Envoyez-la, attendez la réponse d’OSIA, puis continuez dans la même conversation."
-                }
-              ],
-              "callouts": [
-                {
-                  "kind": "example",
-                  "title": {
-                    "en": "Try this",
-                    "fr": "Essayez ceci"
-                  },
-                  "body": {
-                    "en": "Help me plan tomorrow. Give me a short, prioritized checklist.",
-                    "fr": "Aide-moi à organiser demain. Donne-moi une courte liste de priorités."
-                  }
-                }
-              ]
-            }
-          }
+          ]
         },
         {
           "slide_id": "essential.review-actions",
@@ -864,34 +1014,7 @@
           },
           "legacy_ids": [
             "essential.first-requests"
-          ],
-          "platform_variants": {
-            "mobile": {
-              "subtitle": {
-                "en": "The microphone records speech that the PC converts into message text.",
-                "fr": "Le microphone enregistre la parole que le PC convertit en texte de message."
-              },
-              "body_blocks": [
-                {
-                  "en": "Allow microphone access, speak, then review and send the transcript. TTS can read responses when enabled; there is no Mobile wake word.",
-                  "fr": "Autorisez le microphone, parlez, puis vérifiez et envoyez la transcription. La TTS peut lire les réponses lorsqu’elle est activée ; Mobile n’a pas de mot d’activation."
-                }
-              ],
-              "callouts": [
-                {
-                  "kind": "remember",
-                  "title": {
-                    "en": "Remember",
-                    "fr": "À retenir"
-                  },
-                  "body": {
-                    "en": "Speech-to-text creates a message; it does not send one silently.",
-                    "fr": "La reconnaissance vocale crée un message ; elle ne l’envoie pas silencieusement."
-                  }
-                }
-              ]
-            }
-          }
+          ]
         },
         {
           "slide_id": "essential.reconnect",
@@ -902,8 +1025,8 @@
             "fr": "Se reconnecter sereinement"
           },
           "subtitle": {
-            "en": "You now know the minimum needed to begin using OSIA confidently. Make sure one AI method works: either a connected ChatGPT Account, a saved provider API key and selected model, or an installed local Ollama model. Phone pairing is optional.",
-            "fr": "Vous connaissez maintenant le minimum nécessaire pour utiliser OSIA avec confiance. Vérifiez qu’une méthode IA fonctionne : compte ChatGPT connecté, clé API enregistrée avec un modèle choisi, ou modèle Ollama local installé. L’association du téléphone est facultative."
+            "en": "You now know the minimum needed to begin using OSIA confidently. Check that your local model answers. If needed, a connected ChatGPT Account or an API provider can complement it. Phone pairing is optional.",
+            "fr": "Vous connaissez maintenant le minimum nécessaire pour utiliser OSIA avec confiance. Vérifiez que le modèle local répond. Un compte ChatGPT connecté ou un fournisseur API peut compléter votre choix. L’association du téléphone est facultative."
           },
           "body_blocks": [],
           "callouts": [
@@ -933,34 +1056,7 @@
           },
           "legacy_ids": [
             "essential.ready"
-          ],
-          "platform_variants": {
-            "mobile": {
-              "subtitle": {
-                "en": "Locking the phone or changing networks can briefly disconnect it.",
-                "fr": "Verrouiller le téléphone ou changer de réseau peut le déconnecter brièvement."
-              },
-              "body_blocks": [
-                {
-                  "en": "Android can optionally keep a visible foreground connection; iOS may suspend the app. Notifications are local socket events, not APNs push while fully suspended. The PC must remain available.",
-                  "fr": "Android peut conserver une connexion visible au premier plan ; iOS peut suspendre l’app. Les notifications sont des événements socket locaux, pas des push APNs en suspension complète. Le PC doit rester disponible."
-                }
-              ],
-              "callouts": [
-                {
-                  "kind": "example",
-                  "title": {
-                    "en": "Try this",
-                    "fr": "Essayez ceci"
-                  },
-                  "body": {
-                    "en": "Reopen the app and allow one clean reconnect before sending again.",
-                    "fr": "Rouvrez l’app et laissez une reconnexion propre aboutir avant de renvoyer."
-                  }
-                }
-              ]
-            }
-          }
+          ]
         },
         {
           "slide_id": "essential.ready",
@@ -971,8 +1067,8 @@
             "fr": "Vous êtes prêt"
           },
           "subtitle": {
-            "en": "On the PC you can type; with microphone access and working voice settings you can also speak. Every choice can be changed later in Settings. The Master OSIA category remains available offline whenever you want deeper explanations of connections, voice, providers, models, memory, skills, automation and safety.",
-            "fr": "Sur le PC, vous pouvez écrire ; avec l’autorisation du micro et des réglages vocaux fonctionnels, vous pouvez aussi parler. Tous les choix restent modifiables dans les réglages. La catégorie Maîtriser OSIA reste disponible hors ligne pour approfondir les connexions, la voix, les fournisseurs, les modèles, la mémoire, les compétences, l’automatisation et la sécurité."
+            "en": "On the PC you can type; with microphone access and working voice settings you can also speak. Every choice can be changed later in Settings. Reopen the illustrated guide in General to revisit model discovery, voice and optional integrations.",
+            "fr": "Sur le PC, vous pouvez écrire ; avec l’autorisation du micro et des réglages vocaux fonctionnels, vous pouvez aussi parler. Tous les choix restent modifiables dans les réglages. Rouvrez le guide illustré dans Général pour revoir la détection des modèles, la voix et les intégrations facultatives."
           },
           "body_blocks": [],
           "callouts": [
@@ -1000,34 +1096,7 @@
             "type": "none",
             "target": ""
           },
-          "legacy_ids": [],
-          "platform_variants": {
-            "mobile": {
-              "subtitle": {
-                "en": "The PC is running, the phone is paired and the connection state is visible.",
-                "fr": "Le PC fonctionne, le téléphone est associé et l’état de connexion est visible."
-              },
-              "body_blocks": [
-                {
-                  "en": "Messages can be sent, voice stays optional and preferences can change later.",
-                  "fr": "Les messages peuvent être envoyés, la voix reste facultative et les préférences peuvent changer plus tard."
-                }
-              ],
-              "callouts": [
-                {
-                  "kind": "remember",
-                  "title": {
-                    "en": "Remember",
-                    "fr": "À retenir"
-                  },
-                  "body": {
-                    "en": "Finish closes this guide; Help keeps all three tracks available.",
-                    "fr": "Terminer ferme ce guide ; Aide conserve les trois parcours disponibles."
-                  }
-                }
-              ]
-            }
-          }
+          "legacy_ids": []
         }
       ]
     },
@@ -1200,8 +1269,8 @@
           },
           "body_blocks": [
             {
-              "en": "ChatGPT Account uses its isolated managed sign-in. API providers exposed in Models use their own keys, quotas, availability and privacy terms; local Ollama remains a separate local option when installed. Status and errors belong to the selected route, not to OSIA as a promise of service.",
-              "fr": "Compte ChatGPT utilise une connexion gérée et isolée. Les fournisseurs API affichés dans Modèles ont leurs propres clés, quotas, disponibilités et règles de confidentialité ; Ollama reste une option locale distincte s’il est installé. L’état et les erreurs dépendent de la route choisie."
+              "en": "Ollama and LM Studio provide local models. A ChatGPT Account uses Codex sign-in. API providers have their own keys, limits, fees and privacy terms.",
+              "fr": "Ollama et LM Studio proposent des modèles locaux. Un compte ChatGPT utilise la connexion Codex. Les fournisseurs API appliquent leurs propres clés, limites, tarifs et règles de confidentialité."
             }
           ],
           "callouts": [
@@ -1253,8 +1322,8 @@
             "fr": "Routes des fournisseurs"
           },
           "subtitle": {
-            "en": "A provider operates an AI service; an API key is your private access code for that provider. ChatGPT Account is a separate managed connection. It does not reuse an OpenAI API key and is never silently preferred. API providers are Anthropic, OpenAI, DeepSeek, Google, xAI, Groq and Mistral; Ollama is local and keyless.",
-            "fr": "Un fournisseur exploite un service d’IA ; une clé API est votre code d’accès privé à ce fournisseur. Le Compte ChatGPT est une connexion gérée séparée. Il ne réutilise pas une clé API OpenAI et n’est jamais privilégié silencieusement. Les fournisseurs API sont Anthropic, OpenAI, DeepSeek, Google, xAI, Groq et Mistral ; Ollama est local et sans clé."
+            "en": "A provider operates an AI service; an API key is your private access code for that provider. OSIA checks Ollama and LM Studio for local models. The ChatGPT Account connection uses Codex. Additional API providers include Anthropic (Claude API), OpenAI, DeepSeek, Google, xAI, Groq, OpenRouter and Mistral.",
+            "fr": "Un fournisseur exploite un service d’IA ; une clé API est votre code d’accès privé à ce fournisseur. OSIA recherche les modèles locaux dans Ollama et LM Studio. Le compte ChatGPT passe par Codex. Les fournisseurs API incluent Anthropic (Claude API), OpenAI, DeepSeek, Google, xAI, Groq, OpenRouter et Mistral."
           },
           "body_blocks": [],
           "callouts": [],
@@ -1469,8 +1538,8 @@
             "fr": "Vision et modèles locaux"
           },
           "subtitle": {
-            "en": "When the selected model supports image input, OSIA can offer exact-target visual observation alongside structured state. Local Ollama models can avoid a remote image request when installed, but capability, speed and memory use depend on the PC and model.",
-            "fr": "Si le modèle principal ne comprend pas les images, un modèle visuel séparé peut d’abord les décrire. Les modèles Ollama locaux peuvent éviter un appel de discussion distant s’ils sont installés, mais leurs capacités, vitesse et mémoire dépendent du PC et du modèle."
+            "en": "Select a model that supports images for visual tasks. Vision support, speed and memory use depend on the chosen model and your PC.",
+            "fr": "Sélectionnez un modèle compatible avec les images pour les tâches visuelles. Les capacités, la vitesse et la mémoire utilisée dépendent du modèle et du PC."
           },
           "body_blocks": [],
           "callouts": [
@@ -2546,8 +2615,8 @@
           },
           "body_blocks": [
             {
-              "en": "General covers language, appearance, capsule, startup and this guide. Models covers accounts, API keys, models, reasoning and hierarchies. Voice and Wake word configure audio. Memory reviews durable facts. Execution is always full-access (only system-critical destruction is blocked). MCP / Connectors manages integrations. Connection / Mobile manages pairing and server startup. Advanced contains schedules and PC health; Updates and Legal show release and policy information.",
-              "fr": "Général couvre langue, apparence, capsule, démarrage et ce guide. Modèles couvre comptes, clés API, modèles, raisonnement et hiérarchies. Voix et Mot d’activation règlent l’audio. Mémoire examine les faits durables. L’exécution est toujours en accès complet (seule la destruction système critique est bloquée). MCP / Connecteurs gère les intégrations. Connexion / Mobile gère association et serveur. Avancé contient horaires et santé du PC ; Mises à jour et Légal affichent versions et règles."
+              "en": "General includes this guide. Models configures local and online providers. Voice and Wake word cover audio. Memory lists saved facts. MCP / Connectors manages integrations. Connection / Mobile shows authenticated device history. Advanced includes schedules. Updates and Legal show release and policy information.",
+              "fr": "Général inclut ce guide. Modèles configure les fournisseurs locaux et en ligne. Voix et Mot d’activation règlent l’audio. Mémoire affiche les souvenirs. MCP / Connecteurs gère les intégrations. Connexion / Mobile affiche l’historique des appareils authentifiés. Avancé comprend les tâches planifiées. Mises à jour et Informations légales affichent versions et règles."
             }
           ],
           "callouts": [

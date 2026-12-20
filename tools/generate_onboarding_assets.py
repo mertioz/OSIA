@@ -73,12 +73,12 @@ def main() -> int:
         settings.update(
             {
                 "language": "en",
-                "selected_model": "gpt-4.1",
-                "selected_model_provider": "openai",
+                "selected_model": "qwen3:1.7b",
+                "selected_model_provider": "ollama",
                 "ai_hierarchy_enabled": True,
                 "ai_hierarchy": {
-                    "heavy": ["anthropic:claude-sonnet-4-6", "openai:gpt-4.1"],
-                    "medium": ["google:gemini-2.5-flash", "openai:gpt-4.1-mini"],
+                    "heavy": ["ollama:qwen3:1.7b"],
+                    "medium": ["ollama:qwen3:1.7b"],
                 },
                 "tts_provider": "local",
                 "stt_provider": "local",
@@ -108,7 +108,7 @@ def main() -> int:
                 return None
 
         main_popup.threading = types.SimpleNamespace(Thread=_DormantThread)
-        main_popup.refresh_ollama_models_async = lambda callback: callback([])
+        main_popup.refresh_local_models_async = lambda callback, **kwargs: callback([])
         main_popup.autostart_enabled = lambda: False
         main_popup.set_autostart = lambda _enabled: True
         main_popup.get_service_status = lambda _name: "inactive"
@@ -124,6 +124,11 @@ def main() -> int:
         update_controller = UpdateController()
         update_controller._timer.stop()
         panel = main_popup._SettingsPanel(update_controller)
+        # Capturing a standalone Settings panel would otherwise use the
+        # operating system's default style instead of OSIA's popup theme.
+        main_popup.MainPopup._apply_style(panel)
+        panel.setObjectName("guideCapture")
+        panel.setStyleSheet(panel.styleSheet() + "\nQWidget#guideCapture { background: #0d0b12; }")
         panel.resize(*CAPTURE_SIZE)
         panel.show()
         panel._startup_timer.stop()
@@ -170,6 +175,7 @@ def main() -> int:
         capture("settings-voice.png")
 
         panel.show_category("settings.cat.models")
+        panel._ai_provider_combo.setCurrentIndex(panel._ai_provider_combo.findData("ollama"))
         settle()
         hierarchy_y = panel._hier_title.mapTo(panel._settings_stack, QPoint()).y()
         panel._settings_scroll.verticalScrollBar().setValue(max(0, hierarchy_y - 8))
