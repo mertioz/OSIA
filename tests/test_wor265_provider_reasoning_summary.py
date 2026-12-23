@@ -23,7 +23,7 @@ def test_turn_opts_in_only_when_public_summary_has_a_consumer(request_summary):
         thread_id = params["threadId"]
         native_turn_id = "native-turn-wor265"
         client._attempts[thread_id].turn_id = native_turn_id
-        if params.get("summary") == "concise":
+        if params.get("summary") == "auto":
             correlation = {
                 "threadId": thread_id,
                 "turnId": native_turn_id,
@@ -76,7 +76,7 @@ def test_turn_opts_in_only_when_public_summary_has_a_consumer(request_summary):
     )
 
     assert result.text == "One final answer."
-    assert (captured[0].get("summary") == "concise") is request_summary
+    assert captured[0].get("summary") == ("auto" if request_summary else None)
     if request_summary:
         assert len(summaries) == 1
         assert summaries[0] == {

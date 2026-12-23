@@ -5067,7 +5067,7 @@ class AppServerClient:
                     "value": _browser_work_context(attempt.browser_work),
                 }
             if on_reasoning_summary is not None:
-                params["summary"] = "concise"
+                params["summary"] = "auto"
             if output_schema is not None:
                 if not isinstance(output_schema, dict):
                     raise AppServerError(
